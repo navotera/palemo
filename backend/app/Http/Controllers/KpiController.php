@@ -20,7 +20,7 @@ class KpiController extends Controller
 {
     use ApiResponse;
 
-    private const STATUSES = ['not_started', 'in_progress', 'done', 'blocked'];
+    private const STATUSES = ['not_started', 'in_progress', 'done', 'blocked', 'postponed'];
     private const MIMES = ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'];
 
     private function user(Request $request): object { return $request->attributes->get('principal'); }

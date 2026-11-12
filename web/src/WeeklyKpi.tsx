@@ -18,7 +18,7 @@ import "./weekly-kpi.css";
  * memiliki backend (menyusul) — ditampilkan read-only/informasional.
  */
 
-type ActivityStatus = "not_started" | "in_progress" | "done" | "blocked";
+type ActivityStatus = "not_started" | "in_progress" | "done" | "blocked" | "postponed";
 
 type ChecklistItem = {
   id: string;
@@ -90,6 +90,7 @@ const STATUS_LABELS: Record<ActivityStatus, string> = {
   in_progress: "Berjalan",
   done: "Selesai",
   blocked: "Terblokir",
+  postponed: "Ditunda",
 };
 
 const STATUS_ORDER: ActivityStatus[] = [
@@ -97,6 +98,7 @@ const STATUS_ORDER: ActivityStatus[] = [
   "in_progress",
   "done",
   "blocked",
+  "postponed",
 ];
 
 /* ---- API helper ---------------------------------------------------------- */
