@@ -88,6 +88,21 @@ Mode yang ada: **"KPI Saya"** (sudut pandang staff).
 4. **Laporan performa (performance report).**
    Laporan **bulanan dan tahunan** — yang sudah selesai dan yang belum selesai.
 
+5. **Template task mingguan berulang (recurring weekly task templates).**
+   Supervisor/admin membuat **template task** yang selalu tersedia untuk dikerjakan staff
+   **setiap minggu** (muncul otomatis sebagai aktivitas di minggu berjalan tiap staff sasaran).
+   - **Supervisor**: assign template ke **seluruh timnya** atau ke **user tertentu** di timnya.
+   - **Admin**: assign ke **tim tertentu** atau ke **user tertentu**.
+   - Materialisasi: saat minggu berjalan dibuat (`ensureCurrentWeek`) atau via scheduler,
+     setiap template aktif yang menyasar user itu disalin menjadi aktivitas minggu tsb (idempoten —
+     jangan duplikat jika sudah ada; tandai asal template, mis. `source_template_id`).
+   - Status awal `not_started`; staff mengerjakannya seperti aktivitas biasa (checklist/lampiran).
+   - Otorisasi: kelola template = permission baru (mis. `kpi.task_template.manage`, default
+     admin/supervisor), scoping tim/divisi seperti KPI Tim; tenant-scoped + audit.
+   - Model data (usulan): tabel `kpi_task_templates` (tenant_id, created_by, title, note,
+     default_checklist jsonb, target_scope `team|user`, team_id?, nullable `is_active`,
+     `weekday`/kapan muncul opsional) + `kpi_task_template_targets` (template_id, user_id/team_id).
+
 ## 5. Catatan untuk implementasi backend (saat lanjut nanti)
 
 Wajib mengikuti `AGENTS.md` dan standar proyek:

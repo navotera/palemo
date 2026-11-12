@@ -16,8 +16,12 @@ class ApiContext
     {
         $request->attributes->set('request_id', (string) Str::uuid());
         try {
-            $userId = Crypt::decryptString((string) $request->cookie('npms_session'));
+            $raw = Crypt::decryptString((string) $request->cookie('npms_session'));
+            [$userId, $cookieVersion] = array_pad(explode(':', $raw, 2), 2, '0');
             $user = DB::table('users')->where('id', $userId)->first();
+            // Session invalidation: a cookie whose version is behind the user's current
+            // token_version is stale (e.g. after a role change) and is rejected.
+            if ($user && (int) $cookieVersion !== (int) ($user->token_version ?? 0)) $user = null;
         } catch (\Throwable) { $user = null; }
         if (!$user) return response()->json(['data'=>null,'meta'=>['request_id'=>$request->attributes->get('request_id')],'errors'=>[['code'=>'UNAUTHORIZED','message'=>'sign in required']]],401);
         if (session()->has(config('laravel-impersonate.session_key')) && Auth::guard('web')->check()) {

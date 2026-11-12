@@ -14,6 +14,8 @@ import { ProjectCreateForm } from "./ProjectCreateForm";
 import { OrganizationPage } from "./OrganizationPage";
 import { SettingsPage } from "./SettingsPage";
 import { ProjectTemplates } from "./ProjectTemplates";
+import { DashboardHome } from "./DashboardHome";
+import { WeeklyKpi } from "./WeeklyKpi";
 import "./notifications.css";
 type User = {
   id: string;
@@ -37,6 +39,8 @@ type Summary = {
 type Envelope<T> = { data: T; meta: { request_id: string }; errors: null };
 type ImpersonationStatus = { active: boolean; impersonator_id: string | null };
 type View =
+  | "home"
+  | "weekly-kpi"
   | "overview"
   | "projects"
   | "project-templates"
@@ -66,7 +70,9 @@ type GeneralWorkspaceSettings = {
 };
 type WorkspaceTabState = { tabs: WorkspaceTab[]; active_tab_id: string | null };
 const tabLabels: Record<View, string> = {
-  overview: "Executive Overview",
+  home: "Dashboard",
+  "weekly-kpi": "Weekly KPI",
+  overview: "Executive Summary",
   projects: "Project Portfolio",
   "project-templates": "Project Templates",
   "project-template-edit": "Edit Project Template",
@@ -80,6 +86,8 @@ const tabLabels: Record<View, string> = {
   "project-detail": "Project Detail",
 };
 type NavIconName =
+  | "home"
+  | "weekly"
   | "overview"
   | "projects"
   | "organization"
@@ -88,6 +96,8 @@ type NavIconName =
   | "documentation"
   | "settings";
 const viewIcons: Record<View, NavIconName> = {
+  home: "home",
+  "weekly-kpi": "weekly",
   overview: "overview",
   projects: "projects",
   "project-templates": "projects",
@@ -103,6 +113,13 @@ const viewIcons: Record<View, NavIconName> = {
 };
 function NavIcon({ name }: { name: NavIconName }) {
   const paths: Record<NavIconName, React.ReactNode> = {
+    home: <path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z" />,
+    weekly: (
+      <>
+        <rect x="3.5" y="4.5" width="17" height="16" rx="2" />
+        <path d="M3.5 9h17M8 3v3M16 3v3M7.5 13l2 2 4-4" />
+      </>
+    ),
     overview: (
       <>
         <rect x="3" y="3" width="7" height="7" rx="1.5" />
@@ -168,16 +185,16 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 export function App() {
   const queryClient = useQueryClient();
-  const [view, setView] = useState<View>("overview");
+  const [view, setView] = useState<View>("home");
   const [selectedProject, setSelectedProject] = useState("");
   const [selectedTemplate, setSelectedTemplate] = useState("");
   const [docsOpen, setDocsOpen] = useState(false);
   const [portfolioOpen, setPortfolioOpen] = useState(true);
   const [knowledgeOpen, setKnowledgeOpen] = useState(true);
   const [tabs, setTabs] = useState<WorkspaceTab[]>([
-    { id: "overview", view: "overview", label: "Executive Overview" },
+    { id: "home", view: "home", label: "Dashboard" },
   ]);
-  const [activeTabID, setActiveTabID] = useState("overview");
+  const [activeTabID, setActiveTabID] = useState("home");
   const [tabsReady, setTabsReady] = useState(false);
   const [uiMode, setUiMode] = useState<"light" | "dark">("light");
   const [profileOpen, setProfileOpen] = useState(false);
@@ -197,6 +214,7 @@ export function App() {
       "project-detail",
       "project-templates",
       "project-template-edit",
+      "overview",
     ];
     if (view !== "knowledge") setKnowledgeOpen(false);
     if (!projectViews.includes(view)) setPortfolioOpen(false);
@@ -282,10 +300,14 @@ export function App() {
       (tab) => tab.view !== "operations",
     );
     if (restored.length) {
-      setTabs(restored);
       const active =
         restored.find((tab) => tab.id === storedTabs.data?.active_tab_id) ??
         restored[restored.length - 1];
+      if (active.view === "overview" && !restored.some((tab) => tab.view === "home")) {
+        active.view = "home";
+        active.label = "Dashboard";
+      }
+      setTabs(restored);
       setActiveTabID(active.id);
       setView(active.view);
       setSelectedProject(active.projectID ?? "");
@@ -517,8 +539,10 @@ export function App() {
   };
 
   const titles: Record<View, [string, string]> = {
+    home: ["Dashboard", "Your work, all in one place"],
+    "weekly-kpi": ["Weekly KPI", "Weekly activity plan and achievement"],
     overview: [
-      "Executive overview",
+      "Executive Summary",
       "Organization performance and management priorities",
     ],
     projects: ["Project portfolio", "Project health across divisions"],
@@ -568,7 +592,7 @@ export function App() {
   const breadcrumbItems: { label: string; action?: () => void }[] =
     view === "project-edit"
       ? [
-          { label: "Workspace", action: () => navigate("overview") },
+          { label: "Dashboard", action: () => navigate("home") },
           { label: "Project Portfolio", action: () => navigate("projects") },
           {
             label: "Project Detail",
@@ -578,19 +602,19 @@ export function App() {
         ]
       : view === "project-detail"
         ? [
-            { label: "Workspace", action: () => navigate("overview") },
+            { label: "Dashboard", action: () => navigate("home") },
             { label: "Project Portfolio", action: () => navigate("projects") },
           { label: "Project Detail" },
         ]
         : view === "project-templates"
           ? [
-              { label: "Workspace", action: () => navigate("overview") },
+              { label: "Dashboard", action: () => navigate("home") },
               { label: "Project", action: () => navigate("projects") },
               { label: "Template" },
             ]
         : view === "project-create"
           ? [
-              { label: "Workspace", action: () => navigate("overview") },
+              { label: "Dashboard", action: () => navigate("home") },
               {
                 label: "Project Portfolio",
                 action: () => navigate("projects"),
@@ -599,7 +623,7 @@ export function App() {
             ]
           : view === "knowledge" && activeWorkspaceTab?.knowledgePage === "new"
             ? [
-                { label: "Workspace", action: () => navigate("overview") },
+                { label: "Dashboard", action: () => navigate("home") },
                 {
                   label: "Knowledge Library",
                   action: () => navigate("knowledge"),
@@ -608,17 +632,17 @@ export function App() {
               ]
             : view === "knowledge" && knowledgeBreadcrumbTitle
               ? [
-                  { label: "Workspace", action: () => navigate("overview") },
+                  { label: "Dashboard", action: () => navigate("home") },
                   { label: "Knowledge Library", action: () => navigate("knowledge") },
                   { label: knowledgeBreadcrumbTitle },
                 ]
             : [
                 {
-                  label: "Workspace",
+                  label: "Dashboard",
                   action:
-                    view === "overview"
+                    view === "home"
                       ? undefined
-                      : () => navigate("overview"),
+                      : () => navigate("home"),
                 },
                 { label: titles[view][0] },
               ];
@@ -666,24 +690,32 @@ export function App() {
         </div>
         <nav aria-label="Main navigation">
           <button
-            className={view === "overview" ? "nav-item active" : "nav-item"}
-            onClick={() => navigate("overview")}
+            className={view === "home" ? "nav-item active" : "nav-item"}
+            onClick={() => navigate("home")}
           >
-            <NavIcon name="overview" />
-            Executive overview
+            <NavIcon name="home" />
+            Dashboard
+          </button>
+          <button
+            className={view === "weekly-kpi" ? "nav-item active" : "nav-item"}
+            onClick={() => navigate("weekly-kpi")}
+          >
+            <NavIcon name="weekly" />
+            Weekly KPI
           </button>
           <div className="nav-group">
             <button
-              className={view === "projects" || view === "project-create" || view === "project-edit" || view === "project-detail" || view === "project-templates" ? "nav-item active" : "nav-item"}
+              className={view === "overview" || view === "projects" || view === "project-create" || view === "project-edit" || view === "project-detail" || view === "project-templates" ? "nav-item active" : "nav-item"}
               aria-expanded={portfolioOpen}
               onClick={() => { setPortfolioOpen(!portfolioOpen); if (!portfolioOpen) navigate("projects"); }}
             >
               <NavIcon name="projects" />
-              Project portfolio <b>{portfolioOpen ? "-" : "+"}</b>
+              Project Management <b>{portfolioOpen ? "-" : "+"}</b>
             </button>
             {portfolioOpen && <div className="nav-submenu">
               <button className={view === "projects" || view === "project-create" || view === "project-edit" || view === "project-detail" ? "active" : ""} onClick={() => navigate("projects")}>Project List</button>
               <button className={view === "project-templates" ? "active" : ""} onClick={() => navigate("project-templates")}>Template</button>
+              <button className={view === "overview" ? "active" : ""} onClick={() => navigate("overview")}>Executive Summary</button>
             </div>}
           </div>
           <div className="nav-group">
@@ -888,6 +920,17 @@ export function App() {
             </button>
           ))}
         </div>
+        {view === "home" && (
+          <DashboardHome
+            userName={user.data.name}
+            divisions={divisions}
+            onOpenProject={openProject}
+            onOpenProjects={() => navigate("projects")}
+            onCreateProject={() => navigate("project-create")}
+            onCreateKnowledge={openKnowledgeDraft}
+          />
+        )}
+        {view === "weekly-kpi" && <WeeklyKpi userName={user.data.name} userRole={user.data.role} userId={user.data.id} />}
         {view === "overview" && (
           <>
             <section className="metric-grid" aria-label="Executive metrics">

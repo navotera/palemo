@@ -1,22 +1,21 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import {
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import "./weekly-kpi.css";
 
 /**
- * Weekly KPI — mode "KPI Saya" (fase 1, UI only, data dummy).
+ * Weekly KPI — mode "KPI Saya" (inti, tersambung ke backend).
  *
- * Model minggu:
- *  - Minggu berjalan (status "active")  -> grid bebas diedit, autosave (mock).
- *  - Minggu lampau (status "locked")    -> read-only. Untuk mengedit, staff
- *    mengajukan "Minta izin edit" ke supervisor (status jadi "pending").
+ *  - Minggu berjalan (status "active")  -> bisa diedit, tersimpan ke API.
+ *  - Minggu lampau (status "locked")    -> read-only (backend menolak edit 409).
+ *  - Klik nama aktivitas yang sudah ada -> buka kartu detail (checklist, lampiran,
+ *    audit trail). Baris tanpa nama -> inline editor.
  *
- * Pola kartu (ala Trello):
- *  - Grid hanya menampilkan baris ringkas: nama aktivitas, status, catatan.
- *  - Klik nama aktivitas membuka "kartu detail". Di dalam kartu:
- *      • checklist penyelesaian (tambah / centang / hapus)
- *      • lampiran berkas (unggah / hapus) — disimpan lokal (mock)
- *      • audit trail (riwayat perubahan)
- *
- * Catatan: semua data di bawah masih dummy lokal. Belum menyentuh backend.
+ * Target (goals) dari supervisor, review/rating, dan minta-izin-edit belum
+ * memiliki backend (menyusul) — ditampilkan read-only/informasional.
  */
 
 type ActivityStatus = "not_started" | "in_progress" | "done" | "blocked";
@@ -24,56 +23,66 @@ type ActivityStatus = "not_started" | "in_progress" | "done" | "blocked";
 type ChecklistItem = {
   id: string;
   text: string;
-  done: boolean;
+  is_done: boolean;
+  position: number;
 };
 
 type Attachment = {
   id: string;
-  name: string;
-  size: number; // bytes
-  type: string; // MIME type
-  addedAt: string; // ISO
-  url: string; // object URL (lokal, mock)
-};
-
-type AuditEntry = {
-  id: string;
-  at: string; // ISO
-  by: string;
-  field: string;
-  from: string;
-  to: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  uploaded_by: string | null;
+  created_at: string;
 };
 
 type Activity = {
   id: string;
+  week_id: string;
   name: string;
   status: ActivityStatus;
   note: string;
+  position: number;
+  checklist_total: number;
+  checklist_done: number;
+  attachment_count: number;
   checklist: ChecklistItem[];
   attachments: Attachment[];
-  history: AuditEntry[];
+  created_at: string;
+  updated_at: string;
 };
 
-type EditRequestStatus = "none" | "pending";
-
-type ReviewNote = {
-  by: string;
-  role: string;
-  at: string;
-  rating: number; // 1..5
+type ReviewData = {
+  by: string | null;
+  by_name: string | null;
+  rating: number;
   comment: string;
+  at: string | null;
 };
 
-type WeekPlan = {
+type WeekSummary = {
   id: string;
-  startISO: string; // Monday
-  endISO: string; // Sunday
+  week_start: string;
+  week_end: string;
   status: "active" | "locked";
-  editRequest: EditRequestStatus;
-  goals: string[]; // ditetapkan supervisor (read-only)
-  activities: Activity[];
-  review: ReviewNote | null;
+  editable: boolean;
+  goals: string[];
+  activity_count: number;
+  done_count: number;
+  completion: number;
+  review?: ReviewData | null;
+};
+
+type WeekDetail = WeekSummary & { activities: Activity[] };
+
+type HistoryEntry = {
+  id: string;
+  action: string;
+  actor_id: string | null;
+  actor_name: string | null;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  created_at: string;
 };
 
 const STATUS_LABELS: Record<ActivityStatus, string> = {
@@ -90,232 +99,220 @@ const STATUS_ORDER: ActivityStatus[] = [
   "blocked",
 ];
 
-const uid = () =>
-  typeof crypto !== "undefined" && "randomUUID" in crypto
-    ? crypto.randomUUID()
-    : `id-${Math.random().toString(36).slice(2)}`;
+/* ---- API helper ---------------------------------------------------------- */
+
+type Envelope<T> = { data: T; errors: null | Array<{ message: string }> };
+
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, { credentials: "include", ...init });
+  const body = (await response.json()) as Envelope<T>;
+  if (!response.ok) throw new Error(body.errors?.[0]?.message ?? "Permintaan gagal");
+  return body.data;
+}
+
+function jsonInit(method: string, body: unknown, idempotent = false): RequestInit {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (idempotent) headers["Idempotency-Key"] = crypto.randomUUID();
+  return { method, headers, body: JSON.stringify(body) };
+}
+
+const attachmentUrl = (id: string) => `/api/v1/kpi/attachments/${id}`;
+
+async function uploadAttachment(activityID: string, file: File): Promise<Activity> {
+  const form = new FormData();
+  form.append("file", file);
+  const response = await fetch(`/api/v1/kpi/activities/${activityID}/attachments`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Idempotency-Key": crypto.randomUUID() },
+    body: form,
+  });
+  const body = (await response.json()) as Envelope<Activity>;
+  if (!response.ok) throw new Error(body.errors?.[0]?.message ?? "Unggah gagal");
+  return body.data;
+}
+
+/* ---- date helpers (week_start/week_end = YYYY-MM-DD) --------------------- */
 
 function startOfWeek(date: Date): Date {
   const copy = new Date(date);
-  const day = copy.getDay(); // 0 Sun .. 6 Sat
-  const diff = (day + 6) % 7; // days since Monday
+  const day = copy.getDay();
+  const diff = (day + 6) % 7;
   copy.setDate(copy.getDate() - diff);
   copy.setHours(0, 0, 0, 0);
   return copy;
 }
-
 function addDays(date: Date, days: number): Date {
   const copy = new Date(date);
   copy.setDate(copy.getDate() + days);
   return copy;
 }
-
 function toISODate(date: Date): string {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, "0");
   const d = String(date.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
 }
-
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-const ID_FMT = new Intl.DateTimeFormat("id-ID", {
-  day: "numeric",
-  month: "short",
-});
-const ID_FMT_FULL = new Intl.DateTimeFormat("id-ID", {
-  day: "numeric",
-  month: "short",
-  year: "numeric",
-});
-const ID_DATETIME = new Intl.DateTimeFormat("id-ID", {
-  day: "numeric",
-  month: "short",
-  hour: "2-digit",
-  minute: "2-digit",
-});
-const ID_MONTH = new Intl.DateTimeFormat("id-ID", {
-  month: "long",
-  year: "numeric",
-});
-const WEEKDAYS = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"];
+const ID_FMT = new Intl.DateTimeFormat("id-ID", { day: "numeric", month: "short" });
+const ID_FMT_FULL = new Intl.DateTimeFormat("id-ID", { day: "numeric", month: "short", year: "numeric" });
+const ID_DATETIME = new Intl.DateTimeFormat("id-ID", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const ID_MONTH = new Intl.DateTimeFormat("id-ID", { month: "long", year: "numeric" });
+const MONTHS_SHORT = Array.from({ length: 12 }, (_, i) =>
+  new Intl.DateTimeFormat("id-ID", { month: "short" }).format(new Date(2020, i, 1)),
+);
 
 function formatRange(startISO: string, endISO: string): string {
-  const start = new Date(startISO);
-  const end = new Date(endISO);
-  return `${ID_FMT.format(start)} – ${ID_FMT_FULL.format(end)}`;
+  return `${ID_FMT.format(new Date(startISO))} – ${ID_FMT_FULL.format(new Date(endISO))}`;
 }
 
-function completion(activities: Activity[]): number {
-  const total = activities.reduce((n, a) => n + a.checklist.length, 0);
-  if (total === 0) {
-    const done = activities.filter((a) => a.status === "done").length;
-    return activities.length ? Math.round((done / activities.length) * 100) : 0;
+function historyLabel(entry: HistoryEntry): string {
+  const after = entry.after ?? {};
+  const before = entry.before ?? {};
+  switch (entry.action) {
+    case "create":
+      return "Membuat aktivitas";
+    case "delete":
+      return "Menghapus aktivitas";
+    case "update": {
+      if (before.status !== after.status)
+        return `Status: ${STATUS_LABELS[before.status as ActivityStatus] ?? "-"} → ${STATUS_LABELS[after.status as ActivityStatus] ?? "-"}`;
+      if (before.name !== after.name) return "Mengubah nama aktivitas";
+      if (before.note !== after.note) return "Memperbarui catatan";
+      return "Memperbarui aktivitas";
+    }
+    case "checklist_add":
+      return `Checklist ditambah: ${String(after.text ?? "")}`;
+    case "checklist_update":
+      if (typeof after.is_done === "boolean")
+        return after.is_done ? "Checklist ditandai selesai" : "Checklist dibatalkan";
+      return "Checklist diubah";
+    case "checklist_remove":
+      return `Checklist dihapus: ${String(before.text ?? "")}`;
+    case "attachment_add":
+      return `Lampiran ditambah: ${String(after.filename ?? "")}`;
+    case "attachment_remove":
+      return `Lampiran dihapus: ${String(before.filename ?? "")}`;
+    default:
+      return entry.action;
   }
-  const done = activities.reduce(
-    (n, a) => n + a.checklist.filter((c) => c.done).length,
-    0,
+}
+
+/* ---- main component ------------------------------------------------------ */
+
+export function WeeklyKpi({
+  userName,
+  userRole,
+  userId,
+}: {
+  userName: string;
+  userRole: string;
+  userId: string;
+}) {
+  const canTeam = ["supervisor", "manager", "admin"].includes(userRole);
+  const [mode, setMode] = useState<"mine" | "team" | "templates">("mine");
+
+  if (!canTeam) return <MyKpi userName={userName} />;
+
+  return (
+    <div className="wk-shell">
+      <div className="wk-mode-tabs" role="tablist" aria-label="Mode KPI">
+        <button type="button" role="tab" aria-selected={mode === "mine"} className={`wk-mode-tab ${mode === "mine" ? "is-active" : ""}`} onClick={() => setMode("mine")}>KPI Saya</button>
+        <button type="button" role="tab" aria-selected={mode === "team"} className={`wk-mode-tab ${mode === "team" ? "is-active" : ""}`} onClick={() => setMode("team")}>KPI Tim</button>
+        <button type="button" role="tab" aria-selected={mode === "templates"} className={`wk-mode-tab ${mode === "templates" ? "is-active" : ""}`} onClick={() => setMode("templates")}>Template Task</button>
+      </div>
+      {mode === "mine" ? <MyKpi userName={userName} /> : mode === "team" ? <TeamKpi currentUserId={userId} /> : <TemplateTask userRole={userRole} />}
+    </div>
   );
-  return Math.round((done / total) * 100);
 }
 
-function buildMockWeeks(me: string): WeekPlan[] {
-  const thisMonday = startOfWeek(new Date());
-  const lastMonday = addDays(thisMonday, -7);
-  const twoAgoMonday = addDays(thisMonday, -14);
+function MyKpi({ userName }: { userName: string }) {
+  const qc = useQueryClient();
 
-  return [
-    {
-      id: "w-current",
-      startISO: toISODate(thisMonday),
-      endISO: toISODate(addDays(thisMonday, 6)),
-      status: "active",
-      editRequest: "none",
-      goals: [
-        "Rilis modul laporan v2 ke staging sebelum Jumat",
-        "Tutup minimal 8 tiket dukungan prioritas tinggi",
-      ],
-      review: null,
-      activities: [
-        {
-          id: uid(),
-          name: "Finalisasi desain halaman laporan",
-          status: "in_progress",
-          note: "Menunggu masukan dari tim desain.",
-          attachments: [],
-          checklist: [
-            { id: uid(), text: "Wireframe disetujui", done: true },
-            { id: uid(), text: "Komponen chart dibuat", done: true },
-            { id: uid(), text: "Review aksesibilitas", done: false },
-          ],
-          history: [
-            {
-              id: uid(),
-              at: addDays(thisMonday, 1).toISOString(),
-              by: me,
-              field: "Status",
-              from: STATUS_LABELS.not_started,
-              to: STATUS_LABELS.in_progress,
-            },
-          ],
-        },
-        {
-          id: uid(),
-          name: "Integrasi API ekspor PDF",
-          status: "not_started",
-          note: "",
-          attachments: [],
-          checklist: [{ id: uid(), text: "Spesifikasi endpoint", done: false }],
-          history: [],
-        },
-      ],
-    },
-    {
-      id: "w-last",
-      startISO: toISODate(lastMonday),
-      endISO: toISODate(addDays(lastMonday, 6)),
-      status: "locked",
-      editRequest: "none",
-      goals: ["Selesaikan migrasi basis data pengguna"],
-      review: {
-        by: "Sari Dewi",
-        role: "Supervisor",
-        at: addDays(lastMonday, 7).toISOString(),
-        rating: 4,
-        comment:
-          "Progres bagus, lain kali mohon catatan harian lebih rinci untuk aktivitas yang terblokir.",
-      },
-      activities: [
-        {
-          id: uid(),
-          name: "Migrasi tabel pengguna ke skema baru",
-          status: "done",
-          note: "Selesai lebih cepat dari rencana.",
-          attachments: [],
-          checklist: [
-            { id: uid(), text: "Skrip migrasi", done: true },
-            { id: uid(), text: "Verifikasi data", done: true },
-          ],
-          history: [
-            {
-              id: uid(),
-              at: addDays(lastMonday, 3).toISOString(),
-              by: me,
-              field: "Status",
-              from: STATUS_LABELS.in_progress,
-              to: STATUS_LABELS.done,
-            },
-          ],
-        },
-        {
-          id: uid(),
-          name: "Dokumentasi prosedur rollback",
-          status: "done",
-          note: "",
-          attachments: [],
-          checklist: [{ id: uid(), text: "Draf dokumen", done: true }],
-          history: [],
-        },
-      ],
-    },
-    {
-      id: "w-two-ago",
-      startISO: toISODate(twoAgoMonday),
-      endISO: toISODate(addDays(twoAgoMonday, 6)),
-      status: "locked",
-      editRequest: "pending",
-      goals: ["Perbaikan bug prioritas dari rilis sebelumnya"],
-      review: {
-        by: "Sari Dewi",
-        role: "Supervisor",
-        at: addDays(twoAgoMonday, 7).toISOString(),
-        rating: 3,
-        comment: "Beberapa target tidak tercapai, perlu estimasi yang lebih realistis.",
-      },
-      activities: [
-        {
-          id: uid(),
-          name: "Perbaikan bug perhitungan invoice",
-          status: "done",
-          note: "",
-          attachments: [],
-          checklist: [{ id: uid(), text: "Unit test ditambahkan", done: true }],
-          history: [],
-        },
-      ],
-    },
-  ];
-}
-
-export function WeeklyKpi({ userName }: { userName: string }) {
-  const me = userName || "Saya";
-  const [weeks, setWeeks] = useState<WeekPlan[]>(() => buildMockWeeks(me));
-  const [activeWeekID, setActiveWeekID] = useState("w-current");
-  const [savedAt, setSavedAt] = useState<number | null>(null);
-  const [requestModalOpen, setRequestModalOpen] = useState(false);
-  const [requestReason, setRequestReason] = useState("");
+  const [selectedWeekID, setSelectedWeekID] = useState<string | null>(null);
   const [openCardID, setOpenCardID] = useState<string | null>(null);
   const [statusMenuFor, setStatusMenuFor] = useState<string | null>(null);
   const [editingID, setEditingID] = useState<string | null>(null);
-  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [draftName, setDraftName] = useState("");
 
-  const week = weeks.find((w) => w.id === activeWeekID) ?? weeks[0];
-  const weekIndex = weeks.findIndex((w) => w.id === week.id);
-  const editable = week.status === "active";
-  const completionPct = completion(week.activities);
+  const weeksQuery = useQuery({
+    queryKey: ["kpi-weeks"],
+    queryFn: () => api<WeekSummary[]>("/api/v1/kpi/weeks"),
+  });
+  const weeks = weeksQuery.data ?? [];
 
-  // Kartu yang sedang terbuka — diturunkan dari state agar selalu sinkron
-  // dengan hasil edit (bukan snapshot).
-  const openCard =
-    openCardID != null
-      ? week.activities.find((a) => a.id === openCardID) ?? null
-      : null;
+  // Pilih minggu berjalan (paling atas) saat pertama termuat.
+  useEffect(() => {
+    if (!selectedWeekID && weeks.length) setSelectedWeekID(weeks[0].id);
+  }, [weeks, selectedWeekID]);
 
-  // Tutup kartu dengan tombol Escape.
+  const activeWeekID = selectedWeekID ?? weeks[0]?.id ?? null;
+  const weekQuery = useQuery({
+    queryKey: ["kpi-week", activeWeekID],
+    queryFn: () => api<WeekDetail>(`/api/v1/kpi/weeks/${activeWeekID}`),
+    enabled: !!activeWeekID,
+  });
+  const week = weekQuery.data;
+  const editable = !!week?.editable;
+
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ["kpi-week"] });
+    qc.invalidateQueries({ queryKey: ["kpi-weeks"] });
+  };
+
+  // --- mutations ------------------------------------------------------------
+
+  const createActivity = useMutation({
+    mutationFn: (name: string) =>
+      api<Activity>(
+        `/api/v1/kpi/weeks/${activeWeekID}/activities`,
+        jsonInit("POST", { name }, true),
+      ),
+    onSuccess: (activity) => {
+      setEditingID(activity.id);
+      setDraftName(activity.name);
+      refresh();
+    },
+  });
+  const updateActivity = useMutation({
+    mutationFn: (vars: { id: string; body: Partial<Pick<Activity, "name" | "status" | "note">> }) =>
+      api<Activity>(`/api/v1/kpi/activities/${vars.id}`, jsonInit("PATCH", vars.body)),
+    onSuccess: refresh,
+  });
+  const deleteActivity = useMutation({
+    mutationFn: (id: string) => api(`/api/v1/kpi/activities/${id}`, { method: "DELETE" }),
+    onSuccess: refresh,
+  });
+  const addChecklist = useMutation({
+    mutationFn: (vars: { activityID: string; text: string }) =>
+      api<Activity>(`/api/v1/kpi/activities/${vars.activityID}/checklist`, jsonInit("POST", { text: vars.text }, true)),
+    onSuccess: refresh,
+  });
+  const updateChecklist = useMutation({
+    mutationFn: (vars: { id: string; body: { is_done?: boolean; text?: string } }) =>
+      api<Activity>(`/api/v1/kpi/checklist/${vars.id}`, jsonInit("PATCH", vars.body)),
+    onSuccess: refresh,
+  });
+  const deleteChecklist = useMutation({
+    mutationFn: (id: string) => api<Activity>(`/api/v1/kpi/checklist/${id}`, { method: "DELETE" }),
+    onSuccess: refresh,
+  });
+  const uploadAttach = useMutation({
+    mutationFn: (vars: { activityID: string; file: File }) => uploadAttachment(vars.activityID, vars.file),
+    onSuccess: refresh,
+  });
+  const deleteAttach = useMutation({
+    mutationFn: (id: string) => api<Activity>(`/api/v1/kpi/attachments/${id}`, { method: "DELETE" }),
+    onSuccess: refresh,
+  });
+
+  // Tutup kartu dengan Escape.
+  const openCard = week?.activities.find((a) => a.id === openCardID) ?? null;
   useEffect(() => {
     if (!openCard) return;
     const onKey = (e: KeyboardEvent) => {
@@ -325,291 +322,47 @@ export function WeeklyKpi({ userName }: { userName: string }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [openCard]);
 
-  // --- mutation helpers (mock autosave + audit trail) -----------------------
+  // --- inline add / rename --------------------------------------------------
 
-  function markSaved() {
-    setSavedAt(Date.now());
-  }
-
-  function updateWeek(mut: (w: WeekPlan) => WeekPlan) {
-    setWeeks((current) =>
-      current.map((w) => (w.id === week.id ? mut(w) : w)),
-    );
-    markSaved();
-  }
-
-  function updateActivity(
-    activityID: string,
-    mut: (a: Activity) => Activity,
-  ) {
-    updateWeek((w) => ({
-      ...w,
-      activities: w.activities.map((a) =>
-        a.id === activityID ? mut(a) : a,
-      ),
-    }));
-  }
-
-  function audit(
-    activity: Activity,
-    field: string,
-    from: string,
-    to: string,
-  ): AuditEntry[] {
-    if (from === to) return activity.history;
-    const [latest, ...rest] = activity.history;
-    // Gabungkan perubahan beruntun pada field yang sama oleh orang yang sama
-    // (mis. mengetik nama/catatan) menjadi satu entri: from awal, to akhir.
-    if (latest && latest.field === field && latest.by === me) {
-      return [
-        { ...latest, to: to || "(kosong)", at: new Date().toISOString() },
-        ...rest,
-      ];
-    }
-    return [
-      {
-        id: uid(),
-        at: new Date().toISOString(),
-        by: me,
-        field,
-        from: from || "(kosong)",
-        to: to || "(kosong)",
-      },
-      ...activity.history,
-    ];
-  }
-
-  function setName(activity: Activity, name: string) {
-    updateActivity(activity.id, (a) => ({
-      ...a,
-      name,
-      history: audit(a, "Nama aktivitas", a.name, name),
-    }));
-  }
-
-  function setStatus(activity: Activity, status: ActivityStatus) {
-    updateActivity(activity.id, (a) => ({
-      ...a,
-      status,
-      history: audit(a, "Status", STATUS_LABELS[a.status], STATUS_LABELS[status]),
-    }));
-  }
-
-  function setNote(activity: Activity, note: string) {
-    updateActivity(activity.id, (a) => ({
-      ...a,
-      note,
-      history: audit(a, "Catatan", a.note, note),
-    }));
-  }
-
-  function toggleChecklist(activity: Activity, itemID: string) {
-    updateActivity(activity.id, (a) => {
-      const item = a.checklist.find((c) => c.id === itemID);
-      const nextDone = !item?.done;
-      return {
-        ...a,
-        checklist: a.checklist.map((c) =>
-          c.id === itemID ? { ...c, done: nextDone } : c,
-        ),
-        history: audit(
-          a,
-          `Checklist: ${item?.text ?? ""}`,
-          item?.done ? "selesai" : "belum",
-          nextDone ? "selesai" : "belum",
-        ),
-      };
-    });
-  }
-
-  function addChecklistItem(activity: Activity, text: string) {
-    const clean = text.trim();
-    if (!clean) return;
-    updateActivity(activity.id, (a) => ({
-      ...a,
-      checklist: [...a.checklist, { id: uid(), text: clean, done: false }],
-      history: audit(a, "Checklist ditambah", "", clean),
-    }));
-  }
-
-  function removeChecklistItem(activity: Activity, itemID: string) {
-    updateActivity(activity.id, (a) => {
-      const item = a.checklist.find((c) => c.id === itemID);
-      return {
-        ...a,
-        checklist: a.checklist.filter((c) => c.id !== itemID),
-        history: audit(a, "Checklist dihapus", item?.text ?? "", ""),
-      };
-    });
-  }
-
-  function addAttachments(activity: Activity, files: FileList | null) {
-    if (!files || files.length === 0) return;
-    const items: Attachment[] = Array.from(files).map((file) => ({
-      id: uid(),
-      name: file.name,
-      size: file.size,
-      type: file.type,
-      addedAt: new Date().toISOString(),
-      url: URL.createObjectURL(file),
-    }));
-    updateActivity(activity.id, (a) => ({
-      ...a,
-      attachments: [...a.attachments, ...items],
-      history: items.reduce(
-        (hist, it) => [
-          {
-            id: uid(),
-            at: new Date().toISOString(),
-            by: me,
-            field: "Lampiran ditambah",
-            from: "(kosong)",
-            to: it.name,
-          },
-          ...hist,
-        ],
-        a.history,
-      ),
-    }));
-  }
-
-  function removeAttachment(activity: Activity, attID: string) {
-    updateActivity(activity.id, (a) => {
-      const att = a.attachments.find((x) => x.id === attID);
-      if (att) {
-        try {
-          URL.revokeObjectURL(att.url);
-        } catch {
-          /* no-op */
-        }
-      }
-      return {
-        ...a,
-        attachments: a.attachments.filter((x) => x.id !== attID),
-        history: audit(a, "Lampiran dihapus", att?.name ?? "", ""),
-      };
-    });
-  }
-
-  function addRow() {
-    const row: Activity = {
-      id: uid(),
-      name: "",
-      status: "not_started",
-      note: "",
-      checklist: [],
-      attachments: [],
-      history: [],
-    };
-    updateWeek((w) => ({ ...w, activities: [...w.activities, row] }));
-    // Kemudahan: langsung edit inline di baris baru (bukan pop-up).
-    setEditingID(row.id);
-  }
-
-  // Selesai edit nama inline: bersihkan baris kosong, lepas mode edit.
   function finishEditing(activity: Activity) {
+    const name = draftName.trim();
     setEditingID((cur) => (cur === activity.id ? null : cur));
-    if (!activity.name.trim()) removeRow(activity.id);
+    if (!name) {
+      deleteActivity.mutate(activity.id);
+    } else if (name !== activity.name) {
+      updateActivity.mutate({ id: activity.id, body: { name } });
+    }
   }
 
-  function removeRow(activityID: string) {
-    updateWeek((w) => ({
-      ...w,
-      activities: w.activities.filter((a) => a.id !== activityID),
-    }));
-    if (openCardID === activityID) setOpenCardID(null);
-  }
+  // --- render ---------------------------------------------------------------
 
-  function submitEditRequest() {
-    updateWeek((w) => ({ ...w, editRequest: "pending" }));
-    setRequestModalOpen(false);
-    setRequestReason("");
+  if (weeksQuery.isLoading) {
+    return (
+      <section className="weekly-kpi">
+        <p className="wk-empty-inline" style={{ padding: "40px 2px" }}>Memuat KPI…</p>
+      </section>
+    );
   }
-
-  const emptyNameExists = useMemo(
-    () => week.activities.some((a) => !a.name.trim()),
-    [week.activities],
-  );
+  if (weeksQuery.isError || !week) {
+    return (
+      <section className="weekly-kpi">
+        <p className="wk-hint wk-hint-warn" style={{ padding: "40px 2px" }}>
+          Gagal memuat data KPI. Coba muat ulang halaman.
+        </p>
+      </section>
+    );
+  }
 
   return (
     <section className="weekly-kpi" aria-labelledby="weekly-kpi-title">
       <header className="wk-header">
         <div className="wk-heading">
-          <span className="wk-eyebrow">KPI Mingguan</span>
+          <span className="wk-eyebrow">KPI Mingguan ({formatRange(week.week_start, week.week_end)})</span>
           <h1 id="weekly-kpi-title">KPI Saya</h1>
-          <p>Rencana & pencapaian kerja mingguan Anda.</p>
+          <p>Rencana & pencapaian kerja mingguan {userName}.</p>
         </div>
 
-        <div className="wk-week-switch" role="group" aria-label="Pilih minggu">
-          <button
-            type="button"
-            className="wk-week-arrow"
-            aria-label="Minggu sebelumnya"
-            disabled={weekIndex >= weeks.length - 1}
-            onClick={() =>
-              setActiveWeekID(weeks[Math.min(weeks.length - 1, weekIndex + 1)].id)
-            }
-          >
-            ‹
-          </button>
-          <div className="wk-week-anchor">
-            <button
-              type="button"
-              className="wk-week-label"
-              aria-expanded={calendarOpen}
-              aria-haspopup="dialog"
-              title="Lihat kalender"
-              onClick={() => setCalendarOpen((o) => !o)}
-            >
-              <strong>
-                {formatRange(week.startISO, week.endISO)}
-                <ChevronIcon open={calendarOpen} />
-              </strong>
-              <span
-                className={`wk-week-badge ${editable ? "is-active" : "is-locked"}`}
-              >
-                {editable ? (
-                  <>
-                    <i /> Berjalan · bisa diedit
-                  </>
-                ) : (
-                  <>
-                    <LockIcon /> Terkunci
-                  </>
-                )}
-              </span>
-            </button>
-            {calendarOpen && (
-              <>
-                <button
-                  type="button"
-                  className="wk-cal-backdrop"
-                  aria-label="Tutup kalender"
-                  onClick={() => setCalendarOpen(false)}
-                />
-                <WeekCalendar
-                  weeks={weeks}
-                  selectedWeekID={week.id}
-                  onSelect={(id) => {
-                    setActiveWeekID(id);
-                    setCalendarOpen(false);
-                  }}
-                />
-              </>
-            )}
-          </div>
-          <button
-            type="button"
-            className="wk-week-arrow"
-            aria-label="Minggu berikutnya"
-            disabled={weekIndex <= 0}
-            onClick={() =>
-              setActiveWeekID(weeks[Math.max(0, weekIndex - 1)].id)
-            }
-          >
-            ›
-          </button>
-        </div>
+        <WeekPicker weeks={weeks} selectedKey={week.id} onSelect={setSelectedWeekID} />
       </header>
 
       {/* Ringkasan + Target */}
@@ -617,14 +370,13 @@ export function WeeklyKpi({ userName }: { userName: string }) {
         <article className="wk-summary-card">
           <span className="wk-card-label">Penyelesaian minggu ini</span>
           <div className="wk-progress-ring">
-            <strong>{completionPct}%</strong>
+            <strong>{week.completion}%</strong>
           </div>
           <div className="wk-progress-bar" aria-hidden="true">
-            <span style={{ width: `${completionPct}%` }} />
+            <span style={{ width: `${week.completion}%` }} />
           </div>
           <small>
-            {week.activities.length} aktivitas ·{" "}
-            {week.activities.filter((a) => a.status === "done").length} selesai
+            {week.activity_count} aktivitas · {week.done_count} selesai
           </small>
         </article>
 
@@ -643,60 +395,19 @@ export function WeeklyKpi({ userName }: { userName: string }) {
               ))}
             </ul>
           ) : (
-            <p className="wk-empty-inline">Belum ada target yang ditetapkan.</p>
+            <p className="wk-empty-inline">Belum ada target yang ditetapkan supervisor.</p>
           )}
         </article>
       </div>
 
-      {/* Banner kondisi minggu terkunci */}
-      {!editable && (
-        <div
-          className={`wk-lock-banner ${week.editRequest === "pending" ? "is-pending" : ""}`}
-          role="status"
-        >
-          {week.editRequest === "pending" ? (
-            <>
-              <ClockIcon />
-              <div>
-                <strong>Menunggu persetujuan supervisor</strong>
-                <span>
-                  Permintaan izin edit minggu ini sudah dikirim. Grid akan terbuka
-                  setelah disetujui.
-                </span>
-              </div>
-            </>
-          ) : (
-            <>
-              <LockIcon />
-              <div>
-                <strong>Minggu ini sudah terkunci</strong>
-                <span>
-                  Minggu yang sudah lewat tidak bisa diubah. Ajukan izin edit ke
-                  supervisor jika perlu merevisi.
-                </span>
-              </div>
-              <button
-                type="button"
-                className="wk-btn wk-btn-primary"
-                onClick={() => setRequestModalOpen(true)}
-              >
-                Minta izin edit
-              </button>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* Catatan review dari supervisor / owner */}
+      {/* Review dari supervisor */}
       {week.review && (
         <article className="wk-review-card">
           <div className="wk-review-head">
-            <div className="wk-review-avatar">{week.review.by.charAt(0)}</div>
+            <div className="wk-review-avatar">{(week.review.by_name ?? "?").charAt(0)}</div>
             <div>
-              <strong>{week.review.by}</strong>
-              <span>
-                {week.review.role} · {ID_DATETIME.format(new Date(week.review.at))}
-              </span>
+              <strong>{week.review.by_name ?? "Supervisor"}</strong>
+              <span>{week.review.at ? ID_DATETIME.format(new Date(week.review.at)) : ""}</span>
             </div>
             <div className="wk-review-rating" aria-label={`Rating ${week.review.rating} dari 5`}>
               {[1, 2, 3, 4, 5].map((n) => (
@@ -704,8 +415,22 @@ export function WeeklyKpi({ userName }: { userName: string }) {
               ))}
             </div>
           </div>
-          <p>{week.review.comment}</p>
+          {week.review.comment && <p>{week.review.comment}</p>}
         </article>
+      )}
+
+      {/* Banner minggu terkunci (read-only) */}
+      {!editable && (
+        <div className="wk-lock-banner" role="status">
+          <LockIcon />
+          <div>
+            <strong>Minggu ini sudah terkunci</strong>
+            <span>
+              Minggu yang sudah lewat hanya bisa dibaca. Fitur ajukan izin edit ke
+              supervisor akan menyusul.
+            </span>
+          </div>
+        </div>
       )}
 
       {/* Grid aktivitas */}
@@ -713,16 +438,11 @@ export function WeeklyKpi({ userName }: { userName: string }) {
         <div className="wk-grid-toolbar">
           <h2>Aktivitas</h2>
           <div className="wk-toolbar-right">
-            {editable && savedAt && (
-              <span className="wk-saved" aria-live="polite">
-                <CheckIcon /> Tersimpan otomatis
-              </span>
-            )}
             {editable && (
               <button
                 type="button"
                 className="wk-btn wk-btn-ghost"
-                onClick={() => addRow()}
+                onClick={() => createActivity.mutate("")}
               >
                 + Tambah baris
               </button>
@@ -732,31 +452,17 @@ export function WeeklyKpi({ userName }: { userName: string }) {
 
         <div className="wk-grid" role="table">
           <div className="wk-row wk-row-head" role="row">
-            <span role="columnheader" className="wk-col-no">
-              #
-            </span>
-            <span role="columnheader">
-              Nama aktivitas <em>wajib</em>
-            </span>
-            <span role="columnheader" className="wk-col-status">
-              Status
-            </span>
+            <span role="columnheader" className="wk-col-no">#</span>
+            <span role="columnheader">Nama aktivitas</span>
+            <span role="columnheader" className="wk-col-status">Status</span>
           </div>
 
           {week.activities.map((activity, index) => {
-            const invalid = editable && !activity.name.trim();
-            const done = activity.checklist.filter((c) => c.done).length;
-            const total = activity.checklist.length;
             const statusMenuOpen = statusMenuFor === activity.id;
             return (
               <div className="wk-row-group" key={activity.id}>
-                <div
-                  className={`wk-row ${invalid ? "is-invalid" : ""}`}
-                  role="row"
-                >
-                  <span role="cell" className="wk-col-no">
-                    {index + 1}
-                  </span>
+                <div className="wk-row" role="row">
+                  <span role="cell" className="wk-col-no">{index + 1}</span>
 
                   <span role="cell" className="wk-cell-name">
                     <div className="wk-name-wrap">
@@ -764,14 +470,17 @@ export function WeeklyKpi({ userName }: { userName: string }) {
                         <input
                           className="wk-input"
                           autoFocus
-                          value={activity.name}
+                          value={draftName}
                           placeholder="Tulis nama aktivitas…"
-                          onChange={(e) => setName(activity, e.target.value)}
+                          onChange={(e) => setDraftName(e.target.value)}
                           onBlur={() => finishEditing(activity)}
                           onKeyDown={(e) => {
                             if (e.key === "Enter") {
                               e.preventDefault();
-                              if (activity.name.trim()) addRow();
+                              const name = draftName.trim();
+                              if (name && name !== activity.name)
+                                updateActivity.mutate({ id: activity.id, body: { name } });
+                              if (name) createActivity.mutate("");
                               else finishEditing(activity);
                             } else if (e.key === "Escape") {
                               e.preventDefault();
@@ -783,16 +492,15 @@ export function WeeklyKpi({ userName }: { userName: string }) {
                         <button
                           type="button"
                           className="wk-name-open"
-                          title={
-                            editable && !activity.name.trim()
-                              ? "Isi nama aktivitas"
-                              : "Buka kartu aktivitas"
-                          }
-                          onClick={() =>
-                            editable && !activity.name.trim()
-                              ? setEditingID(activity.id)
-                              : setOpenCardID(activity.id)
-                          }
+                          title={editable && !activity.name ? "Isi nama aktivitas" : "Buka kartu aktivitas"}
+                          onClick={() => {
+                            if (editable && !activity.name) {
+                              setDraftName("");
+                              setEditingID(activity.id);
+                            } else {
+                              setOpenCardID(activity.id);
+                            }
+                          }}
                         >
                           {activity.name ? (
                             activity.name
@@ -803,21 +511,21 @@ export function WeeklyKpi({ userName }: { userName: string }) {
                           )}
                         </button>
                       )}
-                      {(total > 0 || activity.attachments.length > 0) && (
+                      {(activity.checklist_total > 0 || activity.attachment_count > 0) && (
                         <div className="wk-row-meta">
-                          {total > 0 && (
+                          {activity.checklist_total > 0 && (
                             <span
-                              className={`wk-meta-chip ${done === total ? "is-complete" : ""}`}
+                              className={`wk-meta-chip ${activity.checklist_done === activity.checklist_total ? "is-complete" : ""}`}
                               title="Checklist"
                             >
                               <CheckSquareIcon />
-                              {done}/{total}
+                              {activity.checklist_done}/{activity.checklist_total}
                             </span>
                           )}
-                          {activity.attachments.length > 0 && (
+                          {activity.attachment_count > 0 && (
                             <span className="wk-meta-chip" title="Lampiran">
                               <PaperclipIcon />
-                              {activity.attachments.length}
+                              {activity.attachment_count}
                             </span>
                           )}
                         </div>
@@ -832,9 +540,6 @@ export function WeeklyKpi({ userName }: { userName: string }) {
                         <ExpandIcon />
                       </button>
                     </div>
-                    {invalid && (
-                      <small className="wk-field-error">Nama wajib diisi</small>
-                    )}
                   </span>
 
                   <span role="cell" className="wk-col-status">
@@ -848,9 +553,7 @@ export function WeeklyKpi({ userName }: { userName: string }) {
                             aria-label="Ubah status"
                             aria-haspopup="menu"
                             aria-expanded={statusMenuOpen}
-                            onClick={() =>
-                              setStatusMenuFor(statusMenuOpen ? null : activity.id)
-                            }
+                            onClick={() => setStatusMenuFor(statusMenuOpen ? null : activity.id)}
                           >
                             <ChevronIcon open={statusMenuOpen} />
                           </button>
@@ -872,14 +575,12 @@ export function WeeklyKpi({ userName }: { userName: string }) {
                                   role="menuitem"
                                   className={`wk-status-opt ${s === activity.status ? "is-current" : ""}`}
                                   onClick={() => {
-                                    setStatus(activity, s);
+                                    if (s !== activity.status)
+                                      updateActivity.mutate({ id: activity.id, body: { status: s } });
                                     setStatusMenuFor(null);
                                   }}
                                 >
-                                  <span
-                                    className={`wk-status-dot status-${s}`}
-                                    aria-hidden="true"
-                                  />
+                                  <span className={`wk-status-dot status-${s}`} aria-hidden="true" />
                                   {STATUS_LABELS[s]}
                                   {s === activity.status && (
                                     <span className="wk-status-check">
@@ -903,11 +604,7 @@ export function WeeklyKpi({ userName }: { userName: string }) {
             <div className="wk-grid-empty">
               Belum ada aktivitas.{" "}
               {editable && (
-                <button
-                  type="button"
-                  className="wk-link"
-                  onClick={() => addRow()}
-                >
+                <button type="button" className="wk-link" onClick={() => createActivity.mutate("")}>
                   Tambah baris pertama
                 </button>
               )}
@@ -916,84 +613,459 @@ export function WeeklyKpi({ userName }: { userName: string }) {
         </div>
 
         {editable && (
-          <button type="button" className="wk-add-row-foot" onClick={() => addRow()}>
+          <button type="button" className="wk-add-row-foot" onClick={() => createActivity.mutate("")}>
             + Tambah aktivitas &nbsp;
             <span className="wk-add-row-hint">ketik nama, <kbd>Enter</kbd> untuk baris berikutnya</span>
           </button>
         )}
-        {editable && emptyNameExists && (
-          <p className="wk-hint wk-hint-warn">
-            Ada baris tanpa nama aktivitas. Isi nama agar tersimpan sebagai KPI.
-          </p>
-        )}
       </section>
 
-      {/* Modal minta izin edit */}
-      {requestModalOpen && (
-        <>
-          <button
-            type="button"
-            className="wk-modal-backdrop"
-            aria-label="Tutup"
-            onClick={() => setRequestModalOpen(false)}
-          />
-          <section
-            className="wk-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="wk-request-title"
-          >
-            <h3 id="wk-request-title">Minta izin edit minggu terkunci</h3>
-            <p className="wk-modal-sub">
-              {formatRange(week.startISO, week.endISO)}
-            </p>
-            <label className="wk-field">
-              <span>Alasan permintaan</span>
-              <textarea
-                value={requestReason}
-                rows={4}
-                placeholder="Jelaskan kenapa minggu ini perlu direvisi…"
-                onChange={(e) => setRequestReason(e.target.value)}
-              />
-            </label>
-            <div className="wk-modal-actions">
-              <button
-                type="button"
-                className="wk-btn wk-btn-ghost"
-                onClick={() => setRequestModalOpen(false)}
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                className="wk-btn wk-btn-primary"
-                disabled={!requestReason.trim()}
-                onClick={submitEditRequest}
-              >
-                Kirim permintaan
-              </button>
-            </div>
-          </section>
-        </>
-      )}
-
-      {/* Kartu detail aktivitas (ala Trello) */}
+      {/* Kartu detail aktivitas */}
       {openCard && (
         <ActivityCard
           activity={openCard}
           editable={editable}
           onClose={() => setOpenCardID(null)}
-          onName={(name) => setName(openCard, name)}
-          onStatus={(status) => setStatus(openCard, status)}
-          onNote={(note) => setNote(openCard, note)}
-          onToggleChecklist={(itemID) => toggleChecklist(openCard, itemID)}
-          onAddChecklist={(text) => addChecklistItem(openCard, text)}
-          onRemoveChecklist={(itemID) => removeChecklistItem(openCard, itemID)}
-          onAddAttachments={(files) => addAttachments(openCard, files)}
-          onRemoveAttachment={(attID) => removeAttachment(openCard, attID)}
-          onDelete={() => removeRow(openCard.id)}
+          onStatus={(status) => updateActivity.mutate({ id: openCard.id, body: { status } })}
+          onName={(name) => updateActivity.mutate({ id: openCard.id, body: { name } })}
+          onNote={(note) => updateActivity.mutate({ id: openCard.id, body: { note } })}
+          onToggleChecklist={(item) => updateChecklist.mutate({ id: item.id, body: { is_done: !item.is_done } })}
+          onAddChecklist={(text) => addChecklist.mutate({ activityID: openCard.id, text })}
+          onRemoveChecklist={(itemID) => deleteChecklist.mutate(itemID)}
+          onUpload={(file) => uploadAttach.mutate({ activityID: openCard.id, file })}
+          onRemoveAttachment={(attID) => deleteAttach.mutate(attID)}
+          onDelete={() => {
+            deleteActivity.mutate(openCard.id);
+            setOpenCardID(null);
+          }}
         />
       )}
+    </section>
+  );
+}
+
+/* ---- KPI Tim (supervisor/manager/admin) --------------------------------- */
+
+type TeamMember = {
+  user: { id: string; name: string; role: string; team: string | null };
+  week_id: string | null;
+  has_week: boolean;
+  activity_count: number;
+  done_count: number;
+  completion: number;
+};
+type TeamResponse = { week_start: string; members: TeamMember[] };
+
+function TeamKpi({ currentUserId }: { currentUserId: string }) {
+  void currentUserId;
+  const qc = useQueryClient();
+  const [weekStart, setWeekStart] = useState(() => toISODate(startOfWeek(new Date())));
+  const [openStaff, setOpenStaff] = useState<{ id: string; name: string; weekId: string } | null>(null);
+  const [openActivityID, setOpenActivityID] = useState<string | null>(null);
+
+  const teamQuery = useQuery({
+    queryKey: ["kpi-team", weekStart],
+    queryFn: () => api<TeamResponse>(`/api/v1/kpi/team?week_start=${weekStart}`),
+  });
+  const staffWeekQuery = useQuery({
+    queryKey: ["kpi-user-week", openStaff?.id, openStaff?.weekId],
+    queryFn: () => api<WeekDetail>(`/api/v1/kpi/users/${openStaff!.id}/weeks/${openStaff!.weekId}`),
+    enabled: !!openStaff?.weekId,
+  });
+
+  const members = teamQuery.data?.members ?? [];
+  const staffWeek = staffWeekQuery.data;
+  const openActivity = staffWeek?.activities.find((a) => a.id === openActivityID) ?? null;
+
+  useEffect(() => {
+    if (!openActivity) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpenActivityID(null); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [openActivity]);
+
+  const weekEnd = toISODate(addDays(new Date(weekStart), 6));
+
+  return (
+    <section className="weekly-kpi" aria-labelledby="weekly-kpi-title">
+      <header className="wk-header">
+        <div className="wk-heading">
+          <span className="wk-eyebrow">KPI Mingguan ({formatRange(weekStart, weekEnd)})</span>
+          <h1 id="weekly-kpi-title">KPI Tim</h1>
+          <p>Pencapaian mingguan staff yang Anda awasi.</p>
+        </div>
+        <WeekPicker weeks={[]} selectedKey={weekStart} onSelect={setWeekStart} anyWeek />
+      </header>
+
+      {openStaff ? (
+        <div className="wk-drill">
+          <button
+            type="button"
+            className="wk-link wk-drill-back"
+            onClick={() => { setOpenStaff(null); setOpenActivityID(null); }}
+          >
+            ← Kembali ke daftar tim
+          </button>
+          <h2 className="wk-drill-title">{openStaff.name}</h2>
+          {staffWeek && (
+            <StaffManagePanel
+              userId={openStaff.id}
+              weekId={openStaff.weekId}
+              initialGoals={staffWeek.goals}
+              initialReview={staffWeek.review ?? null}
+              onSaved={() => {
+                qc.invalidateQueries({ queryKey: ["kpi-user-week"] });
+                qc.invalidateQueries({ queryKey: ["kpi-team"] });
+              }}
+            />
+          )}
+          {staffWeekQuery.isLoading ? (
+            <p className="wk-empty-inline">Memuat KPI staff…</p>
+          ) : !staffWeek ? (
+            <p className="wk-hint wk-hint-warn">Gagal memuat KPI staff.</p>
+          ) : (
+            <div className="wk-grid" role="table">
+              <div className="wk-row wk-row-head" role="row">
+                <span role="columnheader" className="wk-col-no">#</span>
+                <span role="columnheader">Nama aktivitas</span>
+                <span role="columnheader" className="wk-col-status">Status</span>
+              </div>
+              {staffWeek.activities.map((activity, index) => (
+                <div className="wk-row-group" key={activity.id}>
+                  <div className="wk-row" role="row">
+                    <span role="cell" className="wk-col-no">{index + 1}</span>
+                    <span role="cell" className="wk-cell-name">
+                      <div className="wk-name-wrap">
+                        <button type="button" className="wk-name-open" onClick={() => setOpenActivityID(activity.id)}>
+                          {activity.name || <span className="wk-name-empty">—</span>}
+                        </button>
+                        {(activity.checklist_total > 0 || activity.attachment_count > 0) && (
+                          <div className="wk-row-meta">
+                            {activity.checklist_total > 0 && (
+                              <span className={`wk-meta-chip ${activity.checklist_done === activity.checklist_total ? "is-complete" : ""}`} title="Checklist">
+                                <CheckSquareIcon />{activity.checklist_done}/{activity.checklist_total}
+                              </span>
+                            )}
+                            {activity.attachment_count > 0 && (
+                              <span className="wk-meta-chip" title="Lampiran"><PaperclipIcon />{activity.attachment_count}</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </span>
+                    <span role="cell" className="wk-col-status">
+                      <span className={`wk-status-tag status-${activity.status}`}>{STATUS_LABELS[activity.status]}</span>
+                    </span>
+                  </div>
+                </div>
+              ))}
+              {staffWeek.activities.length === 0 && (
+                <div className="wk-grid-empty">Belum ada aktivitas pada minggu ini.</div>
+              )}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="wk-team">
+          {teamQuery.isLoading ? (
+            <p className="wk-empty-inline">Memuat tim…</p>
+          ) : teamQuery.isError ? (
+            <p className="wk-hint wk-hint-warn">Gagal memuat data tim.</p>
+          ) : members.length === 0 ? (
+            <p className="wk-empty-inline">Belum ada staff yang diawasi pada lingkup Anda.</p>
+          ) : (
+            <div className="wk-team-table" role="table">
+              <div className="wk-team-row wk-team-head" role="row">
+                <span role="columnheader">Staff</span>
+                <span role="columnheader">Tim</span>
+                <span role="columnheader" className="wk-team-num">Aktivitas</span>
+                <span role="columnheader">Penyelesaian</span>
+              </div>
+              {members.map((m) => (
+                <button
+                  key={m.user.id}
+                  type="button"
+                  className="wk-team-row"
+                  disabled={!m.has_week}
+                  onClick={() => m.has_week && m.week_id && setOpenStaff({ id: m.user.id, name: m.user.name, weekId: m.week_id })}
+                  title={m.has_week ? `Lihat KPI ${m.user.name}` : "Belum ada KPI minggu ini"}
+                >
+                  <span className="wk-team-staff">
+                    <span className="wk-team-avatar">{m.user.name.charAt(0).toUpperCase()}</span>
+                    <span className="wk-team-staff-info">
+                      <strong>{m.user.name}</strong>
+                      <small>{m.user.role}</small>
+                    </span>
+                  </span>
+                  <span className="wk-team-cell">{m.user.team ?? "—"}</span>
+                  <span className="wk-team-cell wk-team-num">{m.has_week ? `${m.done_count}/${m.activity_count}` : "—"}</span>
+                  <span className="wk-team-completion">
+                    {m.has_week ? (
+                      <>
+                        <span className="wk-team-bar" aria-hidden="true"><span style={{ width: `${m.completion}%` }} /></span>
+                        <b>{m.completion}%</b>
+                      </>
+                    ) : (
+                      <span className="wk-team-empty">Belum ada KPI</span>
+                    )}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {openActivity && openStaff && (
+        <ActivityCard
+          activity={openActivity}
+          editable={false}
+          onClose={() => setOpenActivityID(null)}
+          onName={() => {}}
+          onStatus={() => {}}
+          onNote={() => {}}
+          onToggleChecklist={() => {}}
+          onAddChecklist={() => {}}
+          onRemoveChecklist={() => {}}
+          onUpload={() => {}}
+          onRemoveAttachment={() => {}}
+          onDelete={() => {}}
+          historyUrl={`/api/v1/kpi/users/${openStaff.id}/activities/${openActivity.id}/history`}
+        />
+      )}
+    </section>
+  );
+}
+
+function StaffManagePanel({
+  userId,
+  weekId,
+  initialGoals,
+  initialReview,
+  onSaved,
+}: {
+  userId: string;
+  weekId: string;
+  initialGoals: string[];
+  initialReview: ReviewData | null;
+  onSaved: () => void;
+}) {
+  const [goalsText, setGoalsText] = useState(initialGoals.join("\n"));
+  const [rating, setRating] = useState(initialReview?.rating ?? 0);
+  const [comment, setComment] = useState(initialReview?.comment ?? "");
+  useEffect(() => setGoalsText(initialGoals.join("\n")), [initialGoals]);
+  useEffect(() => { setRating(initialReview?.rating ?? 0); setComment(initialReview?.comment ?? ""); }, [initialReview]);
+
+  const saveGoals = useMutation({
+    mutationFn: () => api<WeekDetail>(`/api/v1/kpi/users/${userId}/weeks/${weekId}/goals`,
+      jsonInit("PUT", { goals: goalsText.split("\n").map((g) => g.trim()).filter(Boolean) })),
+    onSuccess: onSaved,
+    onError: (e) => window.alert((e as Error)?.message ?? "Gagal menyimpan target"),
+  });
+  const saveReview = useMutation({
+    mutationFn: () => api<WeekDetail>(`/api/v1/kpi/users/${userId}/weeks/${weekId}/review`,
+      jsonInit("PUT", { rating, comment })),
+    onSuccess: onSaved,
+    onError: (e) => window.alert((e as Error)?.message ?? "Gagal menyimpan review"),
+  });
+
+  return (
+    <div className="wk-manage">
+      <div className="wk-manage-col">
+        <span className="wk-detail-label"><GoalIcon /> Target (goals)</span>
+        <textarea
+          className="wk-card-note"
+          rows={3}
+          value={goalsText}
+          placeholder="Satu target per baris…"
+          onChange={(e) => setGoalsText(e.target.value)}
+        />
+        <button type="button" className="wk-btn wk-btn-ghost" disabled={saveGoals.isPending} onClick={() => saveGoals.mutate()}>
+          Simpan target
+        </button>
+      </div>
+      <div className="wk-manage-col">
+        <span className="wk-detail-label">Review & rating</span>
+        <div className="wk-rate-row" role="radiogroup" aria-label="Rating">
+          {[1, 2, 3, 4, 5].map((n) => (
+            <button
+              key={n}
+              type="button"
+              className={`wk-rate-star ${n <= rating ? "filled" : ""}`}
+              aria-label={`${n} bintang`}
+              aria-checked={n === rating}
+              role="radio"
+              onClick={() => setRating(n)}
+            >
+              <Star filled={n <= rating} />
+            </button>
+          ))}
+        </div>
+        <textarea
+          className="wk-card-note"
+          rows={2}
+          value={comment}
+          placeholder="Catatan review…"
+          onChange={(e) => setComment(e.target.value)}
+        />
+        <button type="button" className="wk-btn wk-btn-primary" disabled={saveReview.isPending || rating < 1} onClick={() => saveReview.mutate()}>
+          Simpan review
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* ---- Template Task mingguan (supervisor/admin) --------------------------- */
+
+type TaskTemplate = {
+  id: string;
+  title: string;
+  note: string;
+  default_checklist: string[];
+  target_type: "team" | "users";
+  team_id: string | null;
+  team_name: string | null;
+  targets: { id: string; name: string }[];
+  is_active: boolean;
+};
+type TeamRow = { id: string; name: string };
+type UserRow = { id: string; name: string; role: string; team_id: string | null };
+
+function TemplateTask({ userRole }: { userRole: string }) {
+  const qc = useQueryClient();
+  const isAdminOrManager = userRole === "admin" || userRole === "manager";
+  const templatesQ = useQuery({ queryKey: ["kpi-templates"], queryFn: () => api<TaskTemplate[]>("/api/v1/kpi/task-templates") });
+  const teamsQ = useQuery({ queryKey: ["org-teams"], queryFn: () => api<TeamRow[]>("/api/v1/teams") });
+  const usersQ = useQuery({ queryKey: ["org-users"], queryFn: () => api<UserRow[]>("/api/v1/users") });
+
+  const [open, setOpen] = useState(false);
+  const [title, setTitle] = useState("");
+  const [note, setNote] = useState("");
+  const [checklistText, setChecklistText] = useState("");
+  const [targetType, setTargetType] = useState<"team" | "users">("team");
+  const [teamId, setTeamId] = useState("");
+  const [userIds, setUserIds] = useState<string[]>([]);
+
+  const refresh = () => qc.invalidateQueries({ queryKey: ["kpi-templates"] });
+  const reset = () => { setTitle(""); setNote(""); setChecklistText(""); setTargetType("team"); setTeamId(""); setUserIds([]); setOpen(false); };
+
+  const create = useMutation({
+    mutationFn: () => api<TaskTemplate>("/api/v1/kpi/task-templates", jsonInit("POST", {
+      title: title.trim(),
+      note: note.trim(),
+      default_checklist: checklistText.split("\n").map((s) => s.trim()).filter(Boolean),
+      target_type: targetType,
+      ...(targetType === "team" ? { team_id: teamId } : { user_ids: userIds }),
+    }, true)),
+    onSuccess: () => { reset(); refresh(); },
+    onError: (e) => window.alert((e as Error)?.message ?? "Gagal membuat template"),
+  });
+  const toggle = useMutation({
+    mutationFn: (v: { id: string; is_active: boolean }) => api<TaskTemplate>(`/api/v1/kpi/task-templates/${v.id}`, jsonInit("PATCH", { is_active: v.is_active })),
+    onSuccess: refresh,
+  });
+  const remove = useMutation({
+    mutationFn: (id: string) => api(`/api/v1/kpi/task-templates/${id}`, { method: "DELETE" }),
+    onSuccess: refresh,
+  });
+
+  const templates = templatesQ.data ?? [];
+  const teams = teamsQ.data ?? [];
+  const users = usersQ.data ?? [];
+  const canSubmit = title.trim() !== "" && (targetType === "team" ? teamId !== "" : userIds.length > 0);
+
+  return (
+    <section className="weekly-kpi" aria-labelledby="weekly-kpi-title">
+      <header className="wk-header">
+        <div className="wk-heading">
+          <span className="wk-eyebrow">KPI Mingguan</span>
+          <h1 id="weekly-kpi-title">Template Task Mingguan</h1>
+          <p>Task berulang yang otomatis muncul di KPI staff setiap minggu.</p>
+        </div>
+        <button type="button" className="wk-btn wk-btn-primary" onClick={() => setOpen((o) => !o)}>
+          {open ? "Tutup" : "+ Buat template"}
+        </button>
+      </header>
+
+      {open && (
+        <div className="wk-tpl-form">
+          <label className="wk-field"><span>Judul task</span>
+            <input className="wk-input wk-tpl-input" value={title} placeholder="mis. Laporan harian" onChange={(e) => setTitle(e.target.value)} /></label>
+          <label className="wk-field"><span>Catatan (opsional)</span>
+            <textarea className="wk-card-note" rows={2} value={note} onChange={(e) => setNote(e.target.value)} /></label>
+          <label className="wk-field"><span>Checklist default (satu per baris)</span>
+            <textarea className="wk-card-note" rows={3} value={checklistText} placeholder={"Langkah 1\nLangkah 2"} onChange={(e) => setChecklistText(e.target.value)} /></label>
+          <div className="wk-field"><span>Sasaran</span>
+            <div className="wk-tpl-target-type">
+              <label><input type="radio" name="tt" checked={targetType === "team"} onChange={() => setTargetType("team")} /> Satu tim</label>
+              <label><input type="radio" name="tt" checked={targetType === "users"} onChange={() => setTargetType("users")} /> User tertentu</label>
+            </div>
+          </div>
+          {targetType === "team" ? (
+            <label className="wk-field"><span>{isAdminOrManager ? "Tim" : "Tim Anda"}</span>
+              <select className="wk-status-select" value={teamId} onChange={(e) => setTeamId(e.target.value)}>
+                <option value="">— pilih tim —</option>
+                {teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+              </select></label>
+          ) : (
+            <div className="wk-field"><span>Pilih user</span>
+              <div className="wk-tpl-users">
+                {users.map((u) => (
+                  <label key={u.id} className="wk-tpl-user">
+                    <input type="checkbox" checked={userIds.includes(u.id)} onChange={(e) => setUserIds((prev) => e.target.checked ? [...prev, u.id] : prev.filter((x) => x !== u.id))} />
+                    <span>{u.name} <small>{u.role}</small></span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="wk-modal-actions">
+            <button type="button" className="wk-btn wk-btn-ghost" onClick={reset}>Batal</button>
+            <button type="button" className="wk-btn wk-btn-primary" disabled={!canSubmit || create.isPending} onClick={() => create.mutate()}>Simpan template</button>
+          </div>
+        </div>
+      )}
+
+      <div className="wk-grid" role="table" style={{ marginTop: 12 }}>
+        <div className="wk-row wk-row-head" role="row" style={{ gridTemplateColumns: "minmax(200px,2fr) minmax(140px,1fr) 120px 110px" }}>
+          <span role="columnheader">Task</span>
+          <span role="columnheader">Sasaran</span>
+          <span role="columnheader">Status</span>
+          <span role="columnheader">Aksi</span>
+        </div>
+        {templatesQ.isLoading ? (
+          <div className="wk-grid-empty">Memuat…</div>
+        ) : templates.length === 0 ? (
+          <div className="wk-grid-empty">Belum ada template.</div>
+        ) : templates.map((t) => (
+          <div className="wk-row" role="row" key={t.id} style={{ gridTemplateColumns: "minmax(200px,2fr) minmax(140px,1fr) 120px 110px" }}>
+            <span role="cell" className="wk-cell-name">
+              <div className="wk-name-wrap">
+                <span className="wk-static" style={{ fontWeight: 600 }}>{t.title || "—"}</span>
+                {t.default_checklist.length > 0 && (
+                  <span className="wk-meta-chip" title="Checklist default"><CheckSquareIcon />{t.default_checklist.length}</span>
+                )}
+              </div>
+            </span>
+            <span role="cell" className="wk-static">
+              {t.target_type === "team" ? `Tim: ${t.team_name ?? "—"}` : `${t.targets.length} user`}
+            </span>
+            <span role="cell">
+              <label className="wk-tpl-toggle">
+                <input type="checkbox" checked={t.is_active} disabled={toggle.isPending} onChange={(e) => toggle.mutate({ id: t.id, is_active: e.target.checked })} />
+                <span>{t.is_active ? "Aktif" : "Nonaktif"}</span>
+              </label>
+            </span>
+            <span role="cell" className="wk-col-actions">
+              <button type="button" className="wk-icon-btn wk-icon-danger" title="Hapus template" aria-label="Hapus template"
+                onClick={() => { if (window.confirm(`Hapus template "${t.title}"?`)) remove.mutate(t.id); }}>
+                <TrashIcon />
+              </button>
+            </span>
+          </div>
+        ))}
+      </div>
     </section>
   );
 }
@@ -1010,9 +1082,10 @@ function ActivityCard({
   onToggleChecklist,
   onAddChecklist,
   onRemoveChecklist,
-  onAddAttachments,
+  onUpload,
   onRemoveAttachment,
   onDelete,
+  historyUrl,
 }: {
   activity: Activity;
   editable: boolean;
@@ -1020,33 +1093,35 @@ function ActivityCard({
   onName: (name: string) => void;
   onStatus: (status: ActivityStatus) => void;
   onNote: (note: string) => void;
-  onToggleChecklist: (itemID: string) => void;
+  onToggleChecklist: (item: ChecklistItem) => void;
   onAddChecklist: (text: string) => void;
   onRemoveChecklist: (itemID: string) => void;
-  onAddAttachments: (files: FileList | null) => void;
+  onUpload: (file: File) => void;
   onRemoveAttachment: (attID: string) => void;
   onDelete: () => void;
+  historyUrl?: string;
 }) {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [preview, setPreview] = useState<Attachment | null>(null);
-  const done = activity.checklist.filter((c) => c.done).length;
+  const [nameDraft, setNameDraft] = useState(activity.name);
+  const [noteDraft, setNoteDraft] = useState(activity.note);
+  useEffect(() => setNameDraft(activity.name), [activity.name]);
+  useEffect(() => setNoteDraft(activity.note), [activity.note]);
+
+  const histPath = historyUrl ?? `/api/v1/kpi/activities/${activity.id}/history`;
+  const history = useQuery({
+    queryKey: ["kpi-history", histPath],
+    queryFn: () => api<HistoryEntry[]>(histPath),
+  });
+
+  const done = activity.checklist.filter((c) => c.is_done).length;
   const total = activity.checklist.length;
   const pct = total ? Math.round((done / total) * 100) : 0;
 
   return (
     <>
-      <button
-        type="button"
-        className="wk-modal-backdrop"
-        aria-label="Tutup kartu"
-        onClick={onClose}
-      />
-      <section
-        className="wk-card"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="wk-card-title"
-      >
+      <button type="button" className="wk-modal-backdrop" aria-label="Tutup kartu" onClick={onClose} />
+      <section className="wk-card" role="dialog" aria-modal="true" aria-labelledby="wk-card-title">
         <header className="wk-card-head">
           <div className="wk-card-title-row">
             <span className={`wk-status-dot status-${activity.status}`} aria-hidden="true" />
@@ -1054,30 +1129,23 @@ function ActivityCard({
               <input
                 id="wk-card-title"
                 className="wk-card-title-input"
-                value={activity.name}
+                value={nameDraft}
                 placeholder="Nama aktivitas…"
                 autoFocus={!activity.name}
-                onChange={(e) => onName(e.target.value)}
+                onChange={(e) => setNameDraft(e.target.value)}
+                onBlur={() => {
+                  if (nameDraft.trim() !== activity.name) onName(nameDraft.trim());
+                }}
               />
             ) : (
-              <h3 id="wk-card-title" className="wk-card-title-static">
-                {activity.name || "Aktivitas"}
-              </h3>
+              <h3 id="wk-card-title" className="wk-card-title-static">{activity.name || "Aktivitas"}</h3>
             )}
           </div>
-          <button
-            type="button"
-            className="wk-icon-btn"
-            aria-label="Tutup"
-            onClick={onClose}
-          >
-            ×
-          </button>
+          <button type="button" className="wk-icon-btn" aria-label="Tutup" onClick={onClose}>×</button>
         </header>
 
         <div className="wk-card-body">
           <div className="wk-card-main">
-            {/* Status + catatan */}
             <div className="wk-card-meta-row">
               <div className="wk-card-field">
                 <span className="wk-detail-label">Status</span>
@@ -1088,15 +1156,11 @@ function ActivityCard({
                     onChange={(e) => onStatus(e.target.value as ActivityStatus)}
                   >
                     {STATUS_ORDER.map((s) => (
-                      <option key={s} value={s}>
-                        {STATUS_LABELS[s]}
-                      </option>
+                      <option key={s} value={s}>{STATUS_LABELS[s]}</option>
                     ))}
                   </select>
                 ) : (
-                  <span className={`wk-status-tag status-${activity.status}`}>
-                    {STATUS_LABELS[activity.status]}
-                  </span>
+                  <span className={`wk-status-tag status-${activity.status}`}>{STATUS_LABELS[activity.status]}</span>
                 )}
               </div>
             </div>
@@ -1106,10 +1170,13 @@ function ActivityCard({
               {editable ? (
                 <textarea
                   className="wk-card-note"
-                  value={activity.note}
+                  value={noteDraft}
                   rows={3}
                   placeholder="Tambahkan catatan / deskripsi…"
-                  onChange={(e) => onNote(e.target.value)}
+                  onChange={(e) => setNoteDraft(e.target.value)}
+                  onBlur={() => {
+                    if (noteDraft !== activity.note) onNote(noteDraft);
+                  }}
                 />
               ) : (
                 <p className="wk-card-note-static">{activity.note || "—"}</p>
@@ -1119,14 +1186,8 @@ function ActivityCard({
             {/* Checklist */}
             <div className="wk-card-section">
               <div className="wk-section-head">
-                <span className="wk-detail-label">
-                  <CheckSquareIcon /> Checklist
-                </span>
-                {total > 0 && (
-                  <span className="wk-section-count">
-                    {pct}% · {done}/{total}
-                  </span>
-                )}
+                <span className="wk-detail-label"><CheckSquareIcon /> Checklist</span>
+                {total > 0 && <span className="wk-section-count">{pct}% · {done}/{total}</span>}
               </div>
               {total > 0 && (
                 <div className="wk-card-progress" aria-hidden="true">
@@ -1139,13 +1200,11 @@ function ActivityCard({
                     <label>
                       <input
                         type="checkbox"
-                        checked={item.done}
+                        checked={item.is_done}
                         disabled={!editable}
-                        onChange={() => onToggleChecklist(item.id)}
+                        onChange={() => onToggleChecklist(item)}
                       />
-                      <span className={item.done ? "is-done" : ""}>
-                        {item.text}
-                      </span>
+                      <span className={item.is_done ? "is-done" : ""}>{item.text}</span>
                     </label>
                     {editable && (
                       <button
@@ -1159,63 +1218,40 @@ function ActivityCard({
                     )}
                   </li>
                 ))}
-                {total === 0 && (
-                  <li className="wk-empty-inline">Belum ada item checklist.</li>
-                )}
+                {total === 0 && <li className="wk-empty-inline">Belum ada item checklist.</li>}
               </ul>
-              {editable && (
-                <ChecklistAdder onAdd={(text) => onAddChecklist(text)} />
-              )}
+              {editable && <ChecklistAdder onAdd={onAddChecklist} />}
             </div>
 
             {/* Lampiran */}
             <div className="wk-card-section">
               <div className="wk-section-head">
-                <span className="wk-detail-label">
-                  <PaperclipIcon /> Lampiran
-                </span>
+                <span className="wk-detail-label"><PaperclipIcon /> Lampiran</span>
                 {activity.attachments.length > 0 && (
-                  <span className="wk-section-count">
-                    {activity.attachments.length} berkas
-                  </span>
+                  <span className="wk-section-count">{activity.attachments.length} berkas</span>
                 )}
               </div>
               <ul className="wk-attach-list">
                 {activity.attachments.map((att) => {
-                  const isImage = att.type.startsWith("image/");
+                  const isImage = att.content_type.startsWith("image/");
                   const info = (
                     <span className="wk-attach-info">
-                      <strong>{att.name}</strong>
-                      <small>
-                        {formatSize(att.size)} ·{" "}
-                        {ID_DATETIME.format(new Date(att.addedAt))}
-                      </small>
+                      <strong>{att.filename}</strong>
+                      <small>{formatSize(att.size_bytes)} · {ID_DATETIME.format(new Date(att.created_at))}</small>
                     </span>
                   );
                   return (
                     <li key={att.id}>
                       {isImage ? (
-                        <button
-                          type="button"
-                          className="wk-attach-item"
-                          onClick={() => setPreview(att)}
-                          title="Lihat gambar"
-                        >
+                        <button type="button" className="wk-attach-item" onClick={() => setPreview(att)} title="Lihat gambar">
                           <span className="wk-attach-thumb">
-                            <img src={att.url} alt={att.name} />
+                            <img src={attachmentUrl(att.id)} alt={att.filename} />
                           </span>
                           {info}
                         </button>
                       ) : (
-                        <a
-                          href={att.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="wk-attach-item"
-                        >
-                          <span className="wk-attach-icon">
-                            <FileIcon />
-                          </span>
+                        <a href={attachmentUrl(att.id)} target="_blank" rel="noreferrer" className="wk-attach-item">
+                          <span className="wk-attach-icon"><FileIcon /></span>
                           {info}
                         </a>
                       )}
@@ -1232,27 +1268,22 @@ function ActivityCard({
                     </li>
                   );
                 })}
-                {activity.attachments.length === 0 && (
-                  <li className="wk-empty-inline">Belum ada lampiran.</li>
-                )}
+                {activity.attachments.length === 0 && <li className="wk-empty-inline">Belum ada lampiran.</li>}
               </ul>
               {editable && (
                 <>
                   <input
                     ref={fileRef}
                     type="file"
-                    multiple
                     className="wk-file-hidden"
+                    accept="application/pdf,image/jpeg,image/png,image/webp"
                     onChange={(e) => {
-                      onAddAttachments(e.target.files);
+                      const file = e.target.files?.[0];
+                      if (file) onUpload(file);
                       e.target.value = "";
                     }}
                   />
-                  <button
-                    type="button"
-                    className="wk-btn wk-btn-ghost wk-attach-btn"
-                    onClick={() => fileRef.current?.click()}
-                  >
+                  <button type="button" className="wk-btn wk-btn-ghost wk-attach-btn" onClick={() => fileRef.current?.click()}>
                     <PaperclipIcon /> Unggah berkas
                   </button>
                 </>
@@ -1261,11 +1292,7 @@ function ActivityCard({
 
             {editable && (
               <div className="wk-card-danger">
-                <button
-                  type="button"
-                  className="wk-card-delete"
-                  onClick={onDelete}
-                >
+                <button type="button" className="wk-card-delete" onClick={onDelete}>
                   <TrashIcon /> Hapus aktivitas
                 </button>
               </div>
@@ -1274,25 +1301,20 @@ function ActivityCard({
 
           {/* Audit trail */}
           <aside className="wk-card-aside">
-            <span className="wk-detail-label">
-              <HistoryIcon /> Audit trail
-            </span>
-            {activity.history.length === 0 ? (
+            <span className="wk-detail-label"><HistoryIcon /> Audit trail</span>
+            {history.isLoading ? (
+              <p className="wk-empty-inline">Memuat riwayat…</p>
+            ) : (history.data?.length ?? 0) === 0 ? (
               <p className="wk-empty-inline">Belum ada perubahan tercatat.</p>
             ) : (
               <ol className="wk-timeline">
-                {activity.history.map((entry) => (
+                {history.data!.map((entry) => (
                   <li key={entry.id}>
                     <div className="wk-timeline-dot" aria-hidden="true" />
                     <div className="wk-timeline-body">
-                      <strong>{entry.field}</strong>
-                      <div className="wk-diff">
-                        <span className="wk-diff-from">{entry.from}</span>
-                        <span className="wk-diff-arrow">→</span>
-                        <span className="wk-diff-to">{entry.to}</span>
-                      </div>
+                      <strong>{historyLabel(entry)}</strong>
                       <small>
-                        {entry.by} · {ID_DATETIME.format(new Date(entry.at))}
+                        {entry.actor_name ?? "Sistem"} · {ID_DATETIME.format(new Date(entry.created_at))}
                       </small>
                     </div>
                   </li>
@@ -1305,30 +1327,13 @@ function ActivityCard({
 
       {preview && (
         <>
-          <button
-            type="button"
-            className="wk-lightbox-backdrop"
-            aria-label="Tutup pratinjau"
-            onClick={() => setPreview(null)}
-          />
+          <button type="button" className="wk-lightbox-backdrop" aria-label="Tutup pratinjau" onClick={() => setPreview(null)} />
           <div className="wk-lightbox" role="dialog" aria-modal="true">
-            <img src={preview.url} alt={preview.name} />
+            <img src={attachmentUrl(preview.id)} alt={preview.filename} />
             <div className="wk-lightbox-bar">
-              <span className="wk-lightbox-name">{preview.name}</span>
-              <a
-                href={preview.url}
-                download={preview.name}
-                className="wk-btn wk-btn-ghost"
-              >
-                Unduh
-              </a>
-              <button
-                type="button"
-                className="wk-btn wk-btn-ghost"
-                onClick={() => setPreview(null)}
-              >
-                Tutup
-              </button>
+              <span className="wk-lightbox-name">{preview.filename}</span>
+              <a href={attachmentUrl(preview.id)} download={preview.filename} className="wk-btn wk-btn-ghost">Unduh</a>
+              <button type="button" className="wk-btn wk-btn-ghost" onClick={() => setPreview(null)}>Tutup</button>
             </div>
           </div>
         </>
@@ -1339,6 +1344,12 @@ function ActivityCard({
 
 function ChecklistAdder({ onAdd }: { onAdd: (text: string) => void }) {
   const [text, setText] = useState("");
+  const submit = () => {
+    if (text.trim()) {
+      onAdd(text.trim());
+      setText("");
+    }
+  };
   return (
     <div className="wk-checklist-add">
       <input
@@ -1349,168 +1360,139 @@ function ChecklistAdder({ onAdd }: { onAdd: (text: string) => void }) {
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
-            onAdd(text);
-            setText("");
+            submit();
           }
         }}
       />
-      <button
-        type="button"
-        className="wk-btn wk-btn-ghost"
-        onClick={() => {
-          onAdd(text);
-          setText("");
-        }}
-      >
-        Tambah
-      </button>
+      <button type="button" className="wk-btn wk-btn-ghost" onClick={submit}>Tambah</button>
     </div>
   );
 }
 
-/** Mini-calendar: tiap baris = satu minggu. Baris minggu terpilih putih,
- *  lainnya abu. Badge jumlah aktivitas muncul di pojok tanggal Sabtu. */
-function WeekCalendar({
+/* ---- Pemilih minggu inline (kotak "minggu ke-N dalam bulan") -------------- */
+
+function WeekPicker({
   weeks,
-  selectedWeekID,
+  selectedKey,
   onSelect,
+  anyWeek = false,
 }: {
-  weeks: WeekPlan[];
-  selectedWeekID: string;
-  onSelect: (id: string) => void;
+  weeks: WeekSummary[];
+  selectedKey: string;
+  onSelect: (key: string) => void;
+  anyWeek?: boolean;
 }) {
-  const selected = weeks.find((w) => w.id === selectedWeekID) ?? weeks[0];
-  const [cursor, setCursor] = useState(() => new Date(selected.startISO));
+  const selectedStart = anyWeek
+    ? selectedKey
+    : weeks.find((w) => w.id === selectedKey)?.week_start ?? weeks[0]?.week_start ?? toISODate(startOfWeek(new Date()));
+  const [cursor, setCursor] = useState(() => new Date(selectedStart));
+  const [monthPickerOpen, setMonthPickerOpen] = useState(false);
+  const [pickYear, setPickYear] = useState(() => cursor.getFullYear());
   const todayISO = toISODate(new Date());
 
   const monthStart = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
-  const monthEnd = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0);
-  const gridStart = startOfWeek(monthStart);
-  const weeksCount = Math.ceil(
-    ((monthEnd.getTime() - gridStart.getTime()) / 86_400_000 + 1) / 7,
-  );
+  // Minggu ke-N = minggu (Senin–Minggu) yang HARI SENIN-nya jatuh di bulan ini.
+  let firstMonday = startOfWeek(monthStart);
+  if (firstMonday.getMonth() !== cursor.getMonth()) firstMonday = addDays(firstMonday, 7);
 
-  const byMonday = new Map(weeks.map((w) => [w.startISO, w]));
-  const rows = Array.from({ length: weeksCount }, (_, w) => {
-    const monday = addDays(gridStart, w * 7);
-    const plan = byMonday.get(toISODate(monday));
-    const days = Array.from({ length: 7 }, (_, d) => addDays(monday, d));
-    return { plan, days };
-  });
+  const byMonday = new Map(weeks.map((w) => [w.week_start, w]));
+  const boxes: Array<{ number: number; iso: string; plan?: WeekSummary; isCurrent: boolean }> = [];
+  for (let monday = firstMonday, n = 1; monday.getMonth() === cursor.getMonth(); monday = addDays(monday, 7), n++) {
+    const iso = toISODate(monday);
+    const endISO = toISODate(addDays(monday, 6));
+    boxes.push({ number: n, iso, plan: byMonday.get(iso), isCurrent: iso <= todayISO && todayISO <= endISO });
+  }
 
-  const shiftMonth = (delta: number) =>
-    setCursor(new Date(cursor.getFullYear(), cursor.getMonth() + delta, 1));
+  const toggleMonthPicker = () =>
+    setMonthPickerOpen((open) => {
+      if (!open) setPickYear(cursor.getFullYear());
+      return !open;
+    });
 
   return (
-    <section
-      className="wk-cal-pop"
-      role="dialog"
-      aria-label="Kalender minggu"
-      onClick={(e) => e.stopPropagation()}
-    >
-      <header className="wk-cal-head">
-        <button
-          type="button"
-          className="wk-cal-nav"
-          aria-label="Bulan sebelumnya"
-          onClick={() => shiftMonth(-1)}
-        >
-          ‹
-        </button>
-        <strong>{ID_MONTH.format(cursor)}</strong>
-        <button
-          type="button"
-          className="wk-cal-nav"
-          aria-label="Bulan berikutnya"
-          onClick={() => shiftMonth(1)}
-        >
-          ›
-        </button>
-      </header>
-
-      <div className="wk-cal-weekdays" aria-hidden="true">
-        {WEEKDAYS.map((d) => (
-          <span key={d}>{d}</span>
-        ))}
+    <section className="wk-weekpicker" aria-label="Pilih minggu">
+      <div className="wk-weekpicker-head">
+        <div className="wk-monthpick-anchor">
+          <button
+            type="button"
+            className="wk-month-btn"
+            aria-haspopup="dialog"
+            aria-expanded={monthPickerOpen}
+            onClick={toggleMonthPicker}
+          >
+            {ID_MONTH.format(cursor)}
+            <ChevronIcon open={monthPickerOpen} />
+          </button>
+          {monthPickerOpen && (
+            <>
+              <button
+                type="button"
+                className="wk-cal-backdrop"
+                aria-label="Tutup pilih bulan"
+                onClick={() => setMonthPickerOpen(false)}
+              />
+              <div className="wk-monthpick" role="dialog" aria-label="Pilih bulan dan tahun">
+                <div className="wk-monthpick-head">
+                  <button type="button" className="wk-cal-nav" aria-label="Tahun sebelumnya" onClick={() => setPickYear((y) => y - 1)}>‹</button>
+                  <strong>{pickYear}</strong>
+                  <button type="button" className="wk-cal-nav" aria-label="Tahun berikutnya" onClick={() => setPickYear((y) => y + 1)}>›</button>
+                </div>
+                <div className="wk-monthpick-grid">
+                  {MONTHS_SHORT.map((label, index) => {
+                    const active = cursor.getFullYear() === pickYear && cursor.getMonth() === index;
+                    return (
+                      <button
+                        key={label}
+                        type="button"
+                        className={`wk-monthpick-cell ${active ? "is-active" : ""}`}
+                        onClick={() => {
+                          setCursor(new Date(pickYear, index, 1));
+                          setMonthPickerOpen(false);
+                        }}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
       </div>
 
-      <div className="wk-cal-body">
-        {rows.map((row, i) => {
-          const isActive = !!row.plan && row.plan.id === selectedWeekID;
-          const selectable = !!row.plan;
+      <div className="wk-weeks-row">
+        {boxes.map((box) => {
+          const selectable = anyWeek || !!box.plan;
+          const active = anyWeek ? box.iso === selectedKey : !!box.plan && box.plan.id === selectedKey;
+          const count = box.plan?.activity_count ?? 0;
+          const endISO = toISODate(addDays(new Date(box.iso), 6));
           return (
-            <div
-              className={`wk-cal-week ${isActive ? "is-active" : ""} ${selectable ? "is-selectable" : ""}`}
-              key={i}
-              role={selectable ? "button" : undefined}
-              tabIndex={selectable ? 0 : undefined}
-              onClick={() => row.plan && onSelect(row.plan.id)}
-              onKeyDown={(e) => {
-                if (row.plan && (e.key === "Enter" || e.key === " ")) {
-                  e.preventDefault();
-                  onSelect(row.plan.id);
-                }
-              }}
-              title={
-                selectable
-                  ? `${formatRange(row.plan!.startISO, row.plan!.endISO)} · ${row.plan!.activities.length} aktivitas`
-                  : undefined
-              }
+            <button
+              key={box.iso}
+              type="button"
+              className={`wk-week-box ${active ? "is-active" : ""} ${selectable ? "is-selectable" : "is-empty"} ${box.isCurrent && !active ? "is-current" : ""}`}
+              disabled={!selectable}
+              onClick={() => (anyWeek ? onSelect(box.iso) : box.plan && onSelect(box.plan.id))}
+              title={box.plan ? `Minggu ${box.number} · ${formatRange(box.plan.week_start, box.plan.week_end)} · ${count} aktivitas` : `Minggu ${box.number} · ${formatRange(box.iso, endISO)}`}
             >
-              {row.days.map((day, d) => {
-                const outside = day.getMonth() !== cursor.getMonth();
-                const isToday = toISODate(day) === todayISO;
-                const isSaturday = d === 5;
-                const count = row.plan?.activities.length ?? 0;
-                return (
-                  <span
-                    className={`wk-cal-day ${outside ? "is-outside" : ""} ${isToday ? "is-today" : ""}`}
-                    key={d}
-                  >
-                    {day.getDate()}
-                    {isSaturday && selectable && count > 0 && (
-                      <b className="wk-cal-count" title={`${count} aktivitas`}>
-                        {count}
-                      </b>
-                    )}
-                  </span>
-                );
-              })}
-            </div>
+              <span className="wk-week-num">{box.number}</span>
+              {count > 0 && <b className="wk-week-count" title={`${count} aktivitas`}>{count}</b>}
+            </button>
           );
         })}
       </div>
-
-      <footer className="wk-cal-legend">
-        <span>
-          <i className="wk-cal-swatch is-active" /> Minggu aktif
-        </span>
-        <span>
-          <i className="wk-cal-swatch" /> Minggu lain
-        </span>
-        <span>
-          <b className="wk-cal-count static">n</b> jumlah aktivitas
-        </span>
-      </footer>
     </section>
   );
 }
 
-/* ---- ikon inline (stroke, mengikuti pola nav-icon) ---------------------- */
+/* ---- ikon inline -------------------------------------------------------- */
 
 function LockIcon() {
   return (
     <svg className="wk-ico" viewBox="0 0 24 24" aria-hidden="true">
       <rect x="5" y="11" width="14" height="9" rx="2" />
       <path d="M8 11V8a4 4 0 0 1 8 0v3" />
-    </svg>
-  );
-}
-function ClockIcon() {
-  return (
-    <svg className="wk-ico" viewBox="0 0 24 24" aria-hidden="true">
-      <circle cx="12" cy="12" r="8" />
-      <path d="M12 8v4l3 2" />
     </svg>
   );
 }
@@ -1578,22 +1560,14 @@ function TrashIcon() {
 }
 function ChevronIcon({ open }: { open: boolean }) {
   return (
-    <svg
-      className={`wk-ico wk-chevron ${open ? "open" : ""}`}
-      viewBox="0 0 24 24"
-      aria-hidden="true"
-    >
+    <svg className={`wk-ico wk-chevron ${open ? "open" : ""}`} viewBox="0 0 24 24" aria-hidden="true">
       <path d="m7 10 5 5 5-5" />
     </svg>
   );
 }
 function Star({ filled }: { filled: boolean }) {
   return (
-    <svg
-      className={`wk-star ${filled ? "filled" : ""}`}
-      viewBox="0 0 24 24"
-      aria-hidden="true"
-    >
+    <svg className={`wk-star ${filled ? "filled" : ""}`} viewBox="0 0 24 24" aria-hidden="true">
       <path d="m12 3 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 17l-5.2 2.7 1-5.8L3.5 9.9l5.9-.9Z" />
     </svg>
   );
