@@ -6,6 +6,7 @@ use App\Http\Controllers\ProjectRealizationsController;
 use App\Http\Controllers\ExecutionController;
 use App\Http\Controllers\ProjectWorkflowController;
 use App\Http\Controllers\ProjectTemplateController;
+use App\Http\Controllers\KpiController;
 use App\Http\Controllers\PlatformController;
 use App\Http\Controllers\WorkspaceController;
 use App\Http\Controllers\OrganizationController;
@@ -38,6 +39,7 @@ Route::prefix('v1')->group(function () {
         Route::put('/divisions/{id}/leads', [WorkspaceController::class, 'setLeads']);
         Route::get('/users', [WorkspaceController::class, 'users']);
         Route::post('/settings/users', [WorkspaceController::class, 'createUser']);
+        Route::patch('/settings/users/{id}', [WorkspaceController::class, 'updateUser'])->whereUuid('id');
         Route::get('/settings/ai-integration', [WorkspaceController::class, 'aiIntegration']);
         Route::put('/settings/ai-integration', [WorkspaceController::class, 'updateAiIntegration']);
         Route::get('/settings/github-integration', [WorkspaceController::class, 'githubIntegration']);
@@ -49,6 +51,8 @@ Route::prefix('v1')->group(function () {
         Route::patch('/settings/webhooks/{id}', [WorkspaceController::class, 'updateWebhook']);
         Route::post('/settings/webhooks/{id}/tests', [WorkspaceController::class, 'testWebhook']);        Route::get('/settings/general', [WorkspaceController::class, 'generalSettings']);
         Route::patch('/settings/general', [WorkspaceController::class, 'updateGeneralSettings']);
+        Route::get('/settings/role-permissions', [WorkspaceController::class, 'rolePermissions']);
+        Route::put('/settings/role-permissions', [WorkspaceController::class, 'updateRolePermission']);
         Route::get('/calendar/holidays', [WorkspaceController::class, 'holidays'])->middleware('throttle:30,1');
         Route::get('/settings/workspace-tabs', [WorkspaceController::class, 'workspaceTabs']);
         Route::put('/settings/workspace-tabs', [WorkspaceController::class, 'saveWorkspaceTabs']);
@@ -131,6 +135,32 @@ Route::prefix('v1')->group(function () {
         Route::get('/templates/marketplace', fn(Request $r) => envelope($r, []));
         Route::get('/reports/productivity', [ExecutionController::class, 'productivity']);
         Route::get('/reports/productivity.pdf', [ExecutionController::class, 'productivityPdf']);
+
+        // Weekly KPI (core)
+        Route::get('/kpi/weeks', [KpiController::class, 'weeks']);
+        Route::get('/kpi/weeks/current', [KpiController::class, 'currentWeek']);
+        Route::get('/kpi/weeks/{id}', [KpiController::class, 'showWeek'])->whereUuid('id');
+        Route::post('/kpi/weeks/{weekId}/activities', [KpiController::class, 'createActivity'])->whereUuid('weekId');
+        Route::patch('/kpi/activities/{id}', [KpiController::class, 'updateActivity'])->whereUuid('id');
+        Route::delete('/kpi/activities/{id}', [KpiController::class, 'deleteActivity'])->whereUuid('id');
+        Route::get('/kpi/activities/{id}/history', [KpiController::class, 'activityHistory'])->whereUuid('id');
+        Route::post('/kpi/activities/{activityId}/checklist', [KpiController::class, 'addChecklist'])->whereUuid('activityId');
+        Route::patch('/kpi/checklist/{id}', [KpiController::class, 'updateChecklist'])->whereUuid('id');
+        Route::delete('/kpi/checklist/{id}', [KpiController::class, 'deleteChecklist'])->whereUuid('id');
+        Route::post('/kpi/activities/{activityId}/attachments', [KpiController::class, 'uploadAttachment'])->whereUuid('activityId')->middleware('throttle:20,1');
+        Route::get('/kpi/attachments/{id}', [KpiController::class, 'downloadAttachment'])->whereUuid('id');
+        Route::delete('/kpi/attachments/{id}', [KpiController::class, 'deleteAttachment'])->whereUuid('id');
+        // KPI Tim (supervisor/manager/admin)
+        Route::get('/kpi/team', [KpiController::class, 'team']);
+        Route::get('/kpi/users/{userId}/weeks', [KpiController::class, 'userWeeks'])->whereUuid('userId');
+        Route::get('/kpi/users/{userId}/weeks/{weekId}', [KpiController::class, 'userWeek'])->whereUuid('userId')->whereUuid('weekId');
+        Route::get('/kpi/users/{userId}/activities/{activityId}/history', [KpiController::class, 'userActivityHistory'])->whereUuid('userId')->whereUuid('activityId');
+        Route::put('/kpi/users/{userId}/weeks/{weekId}/goals', [KpiController::class, 'setGoals'])->whereUuid('userId')->whereUuid('weekId');
+        Route::put('/kpi/users/{userId}/weeks/{weekId}/review', [KpiController::class, 'setReview'])->whereUuid('userId')->whereUuid('weekId');
+        Route::get('/kpi/task-templates', [KpiController::class, 'taskTemplates']);
+        Route::post('/kpi/task-templates', [KpiController::class, 'createTaskTemplate']);
+        Route::patch('/kpi/task-templates/{id}', [KpiController::class, 'updateTaskTemplate'])->whereUuid('id');
+        Route::delete('/kpi/task-templates/{id}', [KpiController::class, 'deleteTaskTemplate'])->whereUuid('id');
         Route::post('/assistant/query', [PlatformController::class,'ask']);
     });
 });

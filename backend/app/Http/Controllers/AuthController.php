@@ -23,7 +23,7 @@ class AuthController extends Controller
         $user = DB::table('users')->where('external_id', 'development-admin')->first();
         if (!$user) return $this->fail($request, 'NOT_FOUND', 'development admin is not initialized', 404);
         $payload = $this->userPayload($user);
-        return $this->ok($request, ['user'=>$payload])->cookie('npms_session', Crypt::encryptString($user->id), 480, '/', null, false, true, false, 'Lax');
+        return $this->ok($request, ['user'=>$payload])->cookie('npms_session', Crypt::encryptString($user->id.':'.(int)($user->token_version ?? 0)), 480, '/', null, false, true, false, 'Lax');
     }
 
     public function me(Request $request) { return $this->ok($request, $this->userPayload($request->attributes->get('principal'))); }

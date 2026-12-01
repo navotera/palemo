@@ -23,7 +23,7 @@ class OrganizationController extends Controller
 
     private function canManage(Request $request): bool
     {
-        return in_array($this->principal($request)->role, ['admin', 'manager'], true);
+        return \App\Support\Permissions::can($this->tenant($request), $this->principal($request)->role, 'org.manage');
     }
 
     private function audit(Request $request, string $action, string $entityType, string $entityId, array $state): void

@@ -51,3 +51,33 @@
 .app-shell[data-ui-mode="dark"] .general-settings-stack>.settings-section{background:transparent!important}
 .app-shell[data-ui-mode="dark"] .general-setting-row select{border-color:#414943;background:#252d27;color:#d8e0db}
 @media(max-width:700px){.calendar-settings-continuation .general-setting-row label{width:100%;min-width:0}}
+
+/* Editable role select in Users & Roles */
+.role-select{border:1px solid #dadce0;border-radius:999px;padding:4px 26px 4px 12px;font:inherit;font-size:.72rem;font-weight:600;text-transform:capitalize;color:#3c4043;background:#fff;cursor:pointer}
+.role-select:focus{outline:0;border-color:#a8c7fa;box-shadow:0 0 0 2px #a8c7fa44}
+.role-select:disabled{cursor:not-allowed;opacity:.6}
+.app-shell[data-ui-mode="dark"] .role-select{background:#1b221d;border-color:#343c37;color:#d8e0db}
+
+/* Roles & Permissions matrix */
+.perm-matrix{border:1px solid #dadce0;border-radius:10px;overflow:hidden}
+.perm-row{display:grid;grid-template-columns:minmax(200px,2fr) repeat(4,minmax(70px,1fr));align-items:center;border-bottom:1px solid #eceff1}
+.perm-row:last-child{border-bottom:0}
+.perm-head{background:#f8f9fa}
+.perm-head span{padding:10px 12px;color:#70757a;font-size:.68rem;font-weight:600;text-transform:uppercase;letter-spacing:.03em}
+.perm-col{text-align:center;justify-self:center}
+.perm-cap{display:flex;flex-direction:column;gap:2px;padding:12px}
+.perm-cap strong{color:#3c4043;font-size:.85rem}
+.perm-cap small{color:#80868b;font-size:.72rem}
+.perm-cell{display:flex;justify-content:center;align-items:center;padding:12px;min-height:56px}
+.perm-cell input{width:18px;height:18px;accent-color:#1a73e8;cursor:pointer}
+.perm-cell input:disabled{cursor:not-allowed;accent-color:#9aa0a6}
+.perm-group{padding:8px 12px;background:#eef1f4;color:#5f6368;font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;border-bottom:1px solid #eceff1}
+.perm-requires{display:block;margin-top:2px;color:#9aa0a6;font-size:.68rem;font-style:italic}
+.app-shell[data-ui-mode="dark"] .perm-group{background:#20282a;color:#aab5ad;border-color:#2a332c}
+.app-shell[data-ui-mode="dark"] .perm-requires{color:#80868b}
+.app-shell[data-ui-mode="dark"] .perm-matrix{border-color:#343c37}
+.app-shell[data-ui-mode="dark"] .perm-row{border-color:#2a332c}
+.app-shell[data-ui-mode="dark"] .perm-head{background:#171d19}
+.app-shell[data-ui-mode="dark"] .perm-head span{color:#aab5ad}
+.app-shell[data-ui-mode="dark"] .perm-cap strong{color:#d8e0db}
+.app-shell[data-ui-mode="dark"] .perm-cap small{color:#9aa8a0}

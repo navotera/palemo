@@ -92,7 +92,7 @@ export function SettingsPage({
 }) {
   const cache = useQueryClient();
   const [tab, setTab] = useState<
-    "general" | "ai" | "github" | "notifications" | "webhooks" | "types" | "metadata" | "knowledge" | "users"
+    "general" | "ai" | "github" | "notifications" | "webhooks" | "types" | "metadata" | "knowledge" | "users" | "permissions"
   >("general");
   const general = useQuery({
     queryKey: ["settings", "general"],
@@ -139,6 +139,7 @@ export function SettingsPage({
     ["metadata", "Project Metadata"],
     ["knowledge", "Knowledge Types"],
     ["users", "Users & Roles"],
+    ...(currentUserRole==="admin"?[["permissions","Roles & Permissions"]] as const:[]),
   ] as const;
   return (
     <section className="settings-page">
@@ -208,6 +209,7 @@ export function SettingsPage({
               }}
             />
           )}
+          {tab === "permissions" && <RolePermissions />}
 
         </div>
       </div>
@@ -488,6 +490,13 @@ function UsersRoles({
     mutationFn: (id: string) => api(`/api/v1/auth/impersonation/${id}`, { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() } }),
     onSuccess: () => window.location.reload(),
   });
+  const changeRole = useMutation({
+    mutationFn: (v: { id: string; role: string }) =>
+      api<DirectoryUser>(`/api/v1/settings/users/${v.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role: v.role }) }),
+    onSuccess: () => onSaved(),
+    onError: (err) => { window.alert((err as Error)?.message ?? "Gagal mengubah peran"); onSaved(); },
+  });
+  const canManageUsers = currentUserRole === "admin" || currentUserRole === "manager";
   function submit(e: FormEvent) {
     e.preventDefault();
     create.mutate();
@@ -511,7 +520,22 @@ function UsersRoles({
             </span>
             <span className="user-name-with-action"><strong>{user.name}</strong>{currentUserRole === "admin" && user.role !== "admin" && <button type="button" className="user-impersonate-button" aria-label={`Impersonate ${user.name}`} title={`Impersonate ${user.name}`} disabled={impersonate.isPending} onClick={() => { if (window.confirm(`Impersonate ${user.name}?`)) impersonate.mutate(user.id); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7c2.3 1.2 4.9 1.8 8 1.8S17.7 8.2 20 7c0 7-3.1 11-8 11S4 14 4 7Z" /><path d="M7.5 11.5c.8-.8 2.2-.8 3 0M13.5 11.5c.8-.8 2.2-.8 3 0M12 13v1.5" /></svg></button>}</span>
             <span>{user.email}</span>
-            <small className={`role-label role-label--${["admin","manager","supervisor","staff"].includes(user.role)?user.role:"other"}`}>{user.role}</small>
+            {canManageUsers ? (
+              <select
+                className={`role-select role-label--${["admin","manager","supervisor","staff"].includes(user.role)?user.role:"other"}`}
+                value={user.role}
+                disabled={changeRole.isPending || (currentUserRole !== "admin" && user.role === "admin")}
+                aria-label={`Ubah peran ${user.name}`}
+                onChange={(event) => { const role = event.target.value; if (role !== user.role) changeRole.mutate({ id: user.id, role }); }}
+              >
+                <option value="staff">staff</option>
+                <option value="supervisor">supervisor</option>
+                <option value="manager">manager</option>
+                {(currentUserRole === "admin" || user.role === "admin") && <option value="admin">admin</option>}
+              </select>
+            ) : (
+              <small className={`role-label role-label--${["admin","manager","supervisor","staff"].includes(user.role)?user.role:"other"}`}>{user.role}</small>
+            )}
           </div>
         ))}
         {!userPager.pageItems.length&&<p>No users match your search and role filter.</p>}
@@ -888,7 +912,86 @@ function KnowledgeTypes({items,currentUserRole,visibleLimit,onGeneralSaved,onSav
     {reorder.isPending&&<p className="kb-order-status">Saving order...</p>}{(update.isError||create.isError||reorder.isError||saveLimit.isError)&&<p className="settings-error">{update.error?.message??create.error?.message??reorder.error?.message??saveLimit.error?.message}</p>}
     <SettingsDrawer open={open} title="Add Knowledge Type" description="Create a reusable category for organizing knowledge entries." onClose={()=>setOpen(false)}><form className="settings-drawer-form" onSubmit={event=>{event.preventDefault();if(label.trim())create.mutate()}}><label><span>Type name</span><input autoFocus value={label} onChange={event=>setLabel(event.target.value)} placeholder="e.g. Playbooks" required maxLength={50}/></label><label><span>Description</span><input value={description} onChange={event=>setDescription(event.target.value)} placeholder="What belongs in this category?" maxLength={160}/></label><label><span>Emoji or icon</span><input value={icon} onChange={event=>setIcon(event.target.value)} placeholder="📚" maxLength={16}/></label><label><span>Color</span><input type="color" value={color} onChange={event=>setColor(event.target.value)}/></label><DrawerActions busy={create.isPending} disabled={!label.trim()} label="Create Knowledge Type" onCancel={()=>setOpen(false)}/></form></SettingsDrawer>
   </article>;
-}function SettingsSection({
+}
+
+type PermMeta = { key: string; label: string; description: string; group: string; defaults: string[]; requires: string[] };
+type RolePermResponse = { roles: string[]; permissions: PermMeta[]; matrix: Record<string, Record<string, boolean>> };
+
+function RolePermissions() {
+  const cache = useQueryClient();
+  const query = useQuery({
+    queryKey: ["settings", "role-permissions"],
+    queryFn: () => api<RolePermResponse>("/api/v1/settings/role-permissions"),
+  });
+  const update = useMutation({
+    mutationFn: (v: { role: string; permission_key: string; allowed: boolean }) =>
+      api("/api/v1/settings/role-permissions", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(v) }),
+    onSuccess: () => cache.invalidateQueries({ queryKey: ["settings", "role-permissions"] }),
+  });
+  const data = query.data;
+  const roleLabels: Record<string, string> = { manager: "Manager", supervisor: "Supervisor", staff: "Staff" };
+  return (
+    <SettingsSection
+      title="Roles & Permissions"
+      description="Atur kapabilitas yang boleh dilakukan tiap peran. Admin selalu diizinkan dan tidak bisa dibatasi."
+    >
+      {!data ? (
+        <p className="settings-empty">Memuat…</p>
+      ) : (() => {
+        const labelByKey: Record<string, string> = {};
+        data.permissions.forEach((p) => { labelByKey[p.key] = p.label; });
+        const groupOrder: string[] = [];
+        const grouped: Record<string, PermMeta[]> = {};
+        data.permissions.forEach((p) => {
+          if (!grouped[p.group]) { grouped[p.group] = []; groupOrder.push(p.group); }
+          grouped[p.group].push(p);
+        });
+        return (
+          <div className="perm-matrix" role="table">
+            <div className="perm-row perm-head" role="row">
+              <span>Kapabilitas</span>
+              <span className="perm-col">Admin</span>
+              {data.roles.map((r) => <span key={r} className="perm-col">{roleLabels[r] ?? r}</span>)}
+            </div>
+            {groupOrder.map((group) => (
+              <div key={group}>
+                <div className="perm-group">{group}</div>
+                {grouped[group].map((p) => (
+                  <div className="perm-row" role="row" key={p.key}>
+                    <span className="perm-cap">
+                      <strong>{p.label}</strong>
+                      <small>{p.description}</small>
+                      {p.requires.length > 0 && (
+                        <em className="perm-requires">Butuh: {p.requires.map((k) => labelByKey[k] ?? k).join(", ")}</em>
+                      )}
+                    </span>
+                    <span className="perm-cell" title="Admin selalu diizinkan">
+                      <input type="checkbox" checked readOnly disabled />
+                    </span>
+                    {data.roles.map((role) => (
+                      <span className="perm-cell" key={role}>
+                        <input
+                          type="checkbox"
+                          aria-label={`${roleLabels[role] ?? role}: ${p.label}`}
+                          checked={!!data.matrix[role]?.[p.key]}
+                          disabled={update.isPending}
+                          onChange={(e) => update.mutate({ role, permission_key: p.key, allowed: e.target.checked })}
+                        />
+                      </span>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            ))}
+            {update.isError && <p className="settings-error">{(update.error as Error)?.message}</p>}
+          </div>
+        );
+      })()}
+    </SettingsSection>
+  );
+}
+
+function SettingsSection({
   title,
   description,
   action,
@@ -897,8 +1000,8 @@ function KnowledgeTypes({items,currentUserRole,visibleLimit,onGeneralSaved,onSav
 }: {
   title: string;
   description: string;
-  action: string;
-  onAction: () => void;
+  action?: string;
+  onAction?: () => void;
   children: React.ReactNode;
 }) {
   return (
@@ -908,9 +1011,11 @@ function KnowledgeTypes({items,currentUserRole,visibleLimit,onGeneralSaved,onSav
           <h3>{title}</h3>
           <p>{description}</p>
         </div>
-        <button className="settings-add-button create-action" onClick={onAction}>
-          + {action}
-        </button>
+        {action && onAction && (
+          <button className="settings-add-button create-action" onClick={onAction}>
+            + {action}
+          </button>
+        )}
       </header>
       {children}
     </article>
